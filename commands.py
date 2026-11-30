@@ -823,10 +823,16 @@ class CommandsMixin:
         if not targets:
             yield event.plain_result("未解析到有效 QQ 号")
             return
+        fresh_bot_role = await self._get_fresh_action_bot_role(client, gid, event)
+        if fresh_bot_role not in ("owner", "admin"):
+            message = "暂时无法确认机器人在本群的最新角色，请稍后重试" if not fresh_bot_role else "机器人在该群不是管理员/群主，无法执行群管操作"
+            yield event.plain_result(message)
+            return
+        client = self._bind_action_client_to_event(event, client)
         success, fail = 0, 0
         for uid in targets:
             uid_int = self._safe_int(uid, 0)
-            ok_pre, _pre_msg = await self._precheck_member_action(client, gid, uid_int, "ban")
+            ok_pre, _pre_msg = await self._precheck_member_action(client, gid, uid_int, "ban", event=event, fresh_bot_role=fresh_bot_role)
             if not ok_pre:
                 fail += 1
                 await asyncio.sleep(0.1)
@@ -855,10 +861,16 @@ class CommandsMixin:
         if not targets:
             yield event.plain_result("未解析到有效 QQ 号")
             return
+        fresh_bot_role = await self._get_fresh_action_bot_role(client, gid, event)
+        if fresh_bot_role not in ("owner", "admin"):
+            message = "暂时无法确认机器人在本群的最新角色，请稍后重试" if not fresh_bot_role else "机器人在该群不是管理员/群主，无法执行群管操作"
+            yield event.plain_result(message)
+            return
+        client = self._bind_action_client_to_event(event, client)
         success, fail = 0, 0
         for uid in targets:
             uid_int = self._safe_int(uid, 0)
-            ok_pre, _pre_msg = await self._precheck_member_action(client, gid, uid_int, "kick")
+            ok_pre, _pre_msg = await self._precheck_member_action(client, gid, uid_int, "kick", event=event, fresh_bot_role=fresh_bot_role)
             if not ok_pre:
                 fail += 1
                 await asyncio.sleep(0.1)

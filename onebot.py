@@ -22,6 +22,18 @@ except ImportError:  # 独立加载 onebot.py 的单元测试兼容路径
 ONEBOT_CALL_TIMEOUT = 20.0
 
 
+class _SelfIdBoundActionClient:
+    """Route actions from one event through its explicit OneBot account."""
+
+    def __init__(self, client, self_id):
+        self._guardian_raw_client = client
+        self._guardian_self_id = str(self_id)
+
+    async def call_action(self, action, **kwargs):
+        kwargs.setdefault("self_id", self._guardian_self_id)
+        return await self._guardian_raw_client.call_action(action, **kwargs)
+
+
 class OneBotMixin:
     # 统一封装 OneBot / AIOCQHTTP 客户端获取和 API 调用。
     # _get_client 有多级回退：先从事件中取 -> 从缓存的 self._client 取 -> 从 platform_manager 中获取。
@@ -67,12 +79,26 @@ class OneBotMixin:
     def _normalize_action_client(candidate):
         if not candidate:
             return None
+        if isinstance(candidate, _SelfIdBoundActionClient):
+            return candidate._guardian_raw_client
         if hasattr(candidate, 'call_action'):
             return candidate
         api = getattr(candidate, 'api', None)
         if api and hasattr(api, 'call_action'):
             return api
         return None
+
+    def _bind_action_client_to_event(self, event, client):
+        """Bind protected reads/writes to the same explicitly identified bot."""
+        if self._event_platform_name(event) != "aiocqhttp":
+            return client
+        self_id = self._event_bot_id(event)
+        if not self_id:
+            return client
+        raw_client = self._normalize_action_client(client)
+        if not raw_client:
+            return client
+        return _SelfIdBoundActionClient(raw_client, self_id)
 
     def _get_group_id(self, event: AstrMessageEvent) -> str:
         try:
@@ -324,26 +350,13 @@ class OneBotMixin:
 
     async def _get_bot_uin(self, client) -> int:
         """获取当前 bot 自身 QQ 号（带缓存）。失败返回 0。"""
-        cached = getattr(self, "_bot_uin_cache", 0)
-        if cached:
-            return cached
-        try:
-            ok, info, error = await self._call_group_api_result(
-                client, "get_login_info", "获取 bot QQ"
-            )
-            if not ok:
-                if error:
-                    logger.debug(f"[GroupMgr] 获取 bot QQ 失败: {error}")
-                return 0
-            uin = self._safe_int(info.get("user_id", 0), 0) if isinstance(info, dict) else 0
-            if uin:
-                self._bot_uin_cache = uin
-            return uin
-        except Exception as e:
-            logger.debug(f"[GroupMgr] 获取 bot QQ 失败: {e}")
-            return 0
+        _client, bot_id, _scope = await self._resolve_bot_role_scope(
+            None, client, max_wait=ONEBOT_CALL_TIMEOUT
+        )
+        return self._safe_int(bot_id, 0)
 
-    async def _get_role_by_id(self, client, group_id, user_id) -> str:
+    async def _get_role_by_id(self, client, group_id, user_id, self_id=None,
+                             no_cache=False) -> str:
         """直接用 client 查某成员在群里的角色（member/admin/owner），无 event 版本。失败返回 ''。"""
         gid = self._safe_int(group_id, 0)
         uid = self._safe_int(user_id, 0)
@@ -352,69 +365,228 @@ class OneBotMixin:
         try:
             ok, info, error = await self._call_group_api_result(
                 client, "get_group_member_info", "查询群成员角色",
-                group_id=gid, user_id=uid, no_cache=False,
+                group_id=gid, user_id=uid, no_cache=bool(no_cache),
+                **({"self_id": str(self_id)} if self_id else {}),
             )
             if ok and isinstance(info, dict):
-                return info.get("role", "") or ""
+                returned_gid = self._safe_int(info.get("group_id", 0), 0)
+                returned_uid = self._safe_int(info.get("user_id", 0), 0)
+                if (returned_gid and returned_gid != gid) or (returned_uid and returned_uid != uid):
+                    return ""
+                if self._is_missing_member_placeholder(info):
+                    return ""
+                role = info.get("role", "") or ""
+                return role if role in ("owner", "admin", "member") else ""
             if error:
                 logger.debug(f"[GroupMgr] 查询群成员角色失败({group_id}/{user_id}): {error}")
         except Exception as e:
             logger.debug(f"[GroupMgr] 查询群成员角色失败({group_id}/{user_id}): {e}")
         return ""
 
-    # 机器人自身群角色缓存（Issue #89）：角色很少变化，确认值缓存 5 分钟；
-    # 查询失败只短缓存 30 秒，避免每条消息都重查两次 API，又能较快恢复。
+    @staticmethod
+    def _is_missing_member_placeholder(info) -> bool:
+        """Recognize SnowLuma's full absent-member sentinel, not sparse replies."""
+        return (
+            info.get("role") == "member"
+            and info.get("nickname") == ""
+            and info.get("card") == ""
+            and info.get("is_robot") is False
+            and info.get("sex") == "unknown"
+            and info.get("age") == 0
+            and info.get("join_time") == 0
+            and info.get("last_sent_time") == 0
+            and str(info.get("level")) == "0"
+            and info.get("title") == ""
+            and info.get("shut_up_timestamp") == 0
+        )
+
+    # 机器人自身群角色缓存（Issue #89）：按 transport/account/group 隔离，确认值短缓存；
+    # 刷新时跳过协议端缓存，失败只短暂退避，避免协议端故障时形成请求风暴。
     # 机器人被设/撤管理员时 group_admin 通知会调用 _invalidate_bot_role 立即失效。
     # 消息热路径最多等 BOT_ROLE_HOT_WAIT 秒：同群并发查询合并为一次，缓存过期时先用旧值。
-    BOT_ROLE_CACHE_TTL = 300.0
-    BOT_ROLE_FAIL_TTL = 30.0
+    BOT_ROLE_CACHE_TTL = 20.0
+    BOT_ROLE_FAIL_TTL = 5.0
+    BOT_ROLE_STALE_MAX = 20.0
     BOT_ROLE_CACHE_MAX = 2000
     BOT_ROLE_HOT_WAIT = 1.5
+    BOT_ROLE_ACTION_WAIT = 6.0
 
-    async def _fetch_bot_group_role(self, event, gid: str) -> str:
+    @staticmethod
+    def _event_bot_id(event) -> str:
+        """Extract only an explicit bot self ID, never the message sender."""
+        candidates = []
+        getter = getattr(event, "get_self_id", None)
+        if callable(getter):
+            try:
+                candidates.append(getter())
+            except Exception:
+                pass
+        for raw in (getattr(event, "raw_event", None),
+                    getattr(event, "raw_message", None),
+                    getattr(getattr(event, "message_obj", None), "raw_message", None)):
+            if isinstance(raw, dict):
+                candidates.append(raw.get("self_id"))
+        for value in candidates:
+            if isinstance(value, (str, int)) and not isinstance(value, bool):
+                text = str(value).strip()
+                if text.isdigit() and int(text) > 0:
+                    return text
+        return ""
+
+    @staticmethod
+    def _role_scope_key(client, bot_id="") -> str:
+        return f"client:{id(client)}:bot:{bot_id}" if bot_id else f"client:{id(client)}"
+
+    async def _resolve_bot_role_scope(self, event=None, client=None, self_id=None,
+                                      max_wait=None, refresh_identity=False):
+        """Resolve the exact transport/account used for a bot-role query."""
+        client = self._normalize_action_client(client) if client is not None else None
+        event_client = self._normalize_action_client(getattr(event, "bot", None)) if event else None
+        if event_client:
+            if client is not None and client is not event_client:
+                return None, "", ""
+            client = event_client
+        if client is None:
+            pm = getattr(getattr(self, "context", None), "platform_manager", None)
+            if pm is None:
+                client = self._normalize_action_client(getattr(self, "_client", None))
+            else:
+                client = None
+            clients = []
+            try:
+                insts = list(pm.get_insts() or []) if pm is not None and hasattr(pm, "get_insts") else list(getattr(pm, "_platforms", {}).values()) if pm is not None else []
+            except Exception:
+                insts = []
+            for inst in insts:
+                candidate = getattr(inst, "get_client", lambda: None)()
+                if inspect.isawaitable(candidate):
+                    candidate = await candidate
+                candidate = self._normalize_action_client(candidate)
+                if candidate and candidate not in clients:
+                    clients.append(candidate)
+            if pm is not None:
+                if len(clients) != 1:
+                    return None, "", ""
+                client = clients[0]
+        bot_id = str(self_id or "").strip()
+        event_id = self._event_bot_id(event)
+        if bot_id and event_id and bot_id != event_id:
+            return None, "", ""
+        if not bot_id:
+            bot_id = event_id
+        # For a shared reverse connection, self_id routes the protocol action.
+        route_id = bot_id if bot_id and event is not None and self._event_platform_name(event) == "aiocqhttp" else ""
+        if not bot_id:
+            identity_cache = getattr(self, "_bot_uin_cache_by_client", None)
+            if identity_cache is None:
+                identity_cache = self._bot_uin_cache_by_client = {}
+            cached = None if refresh_identity else identity_cache.get(id(client))
+            if cached and cached[0] is client and time.time() - cached[2] < 60.0:
+                bot_id = str(cached[1])
+            else:
+                kwargs = {"self_id": route_id} if route_id else {}
+                async def fetch_identity():
+                    ok, info, _error = await self._call_group_api_result(
+                        client, "get_login_info", "获取 bot QQ", **kwargs
+                    )
+                    return str(self._safe_int(info.get("user_id", 0), 0)) if ok and isinstance(info, dict) else ""
+                identity_task = shared_task(
+                    self, "_bot_uin_inflight", id(client), fetch_identity
+                )
+                ok, resolved = await wait_shared(identity_task, max_wait)
+                bot_id = resolved if ok else ""
+                if bot_id:
+                    if len(identity_cache) >= 32:
+                        identity_cache.clear()
+                    identity_cache[id(client)] = (client, int(bot_id), time.time())
+        if not bot_id.isdigit() or int(bot_id) <= 0:
+            return None, "", ""
+        return client, bot_id, self._role_scope_key(client, bot_id)
+
+    async def _fetch_bot_group_role(self, event, gid: str, cache_key: str,
+                                    client, bot_id, route_id) -> str:
         """实际查询机器人群角色并写缓存，失败返回 ''。"""
-        epoch = getattr(self, "_role_epoch", 0)
         role = ""
         try:
-            client = await self._get_client(event)
-            if client:
-                uin = await self._get_bot_uin(client)
-                if uin:
-                    role = await self._get_role_by_id(client, gid, uin)
+            role = await self._get_role_by_id(
+                client, gid, bot_id, self_id=route_id, no_cache=True,
+            )
         except Exception as e:
             logger.debug(f"[GroupMgr] 查询机器人群角色失败({gid}): {e}")
             role = ""
-        if getattr(self, "_role_epoch", 0) != epoch:
-            return role  # 查询期间角色缓存被失效（机器人刚被设/撤管理员），结果可能过时，不写缓存
+        inflight = getattr(self, "_bot_role_inflight", {})
+        current_task = asyncio.current_task()
+        if inflight.get(cache_key) is not current_task:
+            return ""  # 失效后的旧结果既不缓存也不交给旧请求调用方
         cache = getattr(self, "_bot_role_cache", None)
         if cache is None:
             cache = self._bot_role_cache = {}
-        if len(cache) >= self.BOT_ROLE_CACHE_MAX and gid not in cache:
+        if len(cache) >= self.BOT_ROLE_CACHE_MAX and cache_key not in cache:
             cache.clear()
-        cache[gid] = (role, time.time(), self.BOT_ROLE_CACHE_TTL if role else self.BOT_ROLE_FAIL_TTL)
-        return role
+            getattr(self, "_bot_role_client_refs", {}).clear()
+        cache_entry = (role, time.time(), self.BOT_ROLE_CACHE_TTL if role else self.BOT_ROLE_FAIL_TTL)
+        cache[cache_key] = cache_entry
+        client_refs = getattr(self, "_bot_role_client_refs", None)
+        if client_refs is None:
+            client_refs = self._bot_role_client_refs = {}
+        client_refs[cache_key] = client
+        return role, cache_entry
 
-    async def _get_bot_group_role(self, event, group_id, max_wait=None, allow_stale=False) -> str:
+    async def _get_bot_group_role(self, event, group_id, max_wait=None,
+                                  allow_stale=False, force=False, client=None,
+                                  self_id=None) -> str:
         """返回机器人在某群的角色（owner/admin/member），查询失败或未及时返回时为 ''。
 
-        同一群的并发查询共享一个进行中的请求。allow_stale=True 时缓存过期也先返回
-        上次确认的角色并后台刷新；max_wait 限制本次最多等待的秒数，超时返回 ''，
+        同一群的并发查询共享一个进行中的请求。allow_stale=True 时仅在短暂宽限期
+        返回上次确认的角色并后台刷新；max_wait 限制本次最多等待的秒数，超时返回 ''，
         查询在后台继续并写入缓存。
         """
         gid = str(group_id or "")
         if not gid:
             return ""
+        started = time.monotonic()
+        try:
+            refresh_identity = bool(force and not self_id and not self._event_bot_id(event))
+            resolver = self._resolve_bot_role_scope(
+                event, client, self_id, max_wait=max_wait,
+                refresh_identity=refresh_identity,
+            )
+            client, bot_id, scope = (
+                await asyncio.wait_for(resolver, max_wait)
+                if max_wait is not None else await resolver
+            )
+        except asyncio.TimeoutError:
+            return ""
+        if not client or not bot_id:
+            return ""
+        cache_key = f"{scope}:{gid}"
         cache = getattr(self, "_bot_role_cache", None)
         if cache is None:
             cache = self._bot_role_cache = {}
-        hit = cache.get(gid)
-        if hit and time.time() - hit[1] < hit[2]:
+        hit = cache.get(cache_key)
+        now = time.time()
+        if not force and hit and now - hit[1] < hit[2]:
             return hit[0]
-        task = shared_task(self, "_bot_role_inflight", gid, lambda: self._fetch_bot_group_role(event, gid))
-        if allow_stale and hit and hit[0]:
+        route_id = str(self_id or "").strip()
+        if not route_id and event is not None and self._event_platform_name(event) == "aiocqhttp":
+            route_id = bot_id
+        task = shared_task(self, "_bot_role_inflight", cache_key,
+                           lambda: self._fetch_bot_group_role(event, gid, cache_key,
+                                                              client, bot_id, route_id))
+        if task is not getattr(self, "_bot_role_inflight", {}).get(cache_key):
+            return ""
+        if not force and allow_stale and hit and hit[0] and now - hit[1] < hit[2] + self.BOT_ROLE_STALE_MAX:
             return hit[0]
-        ok, role = await wait_shared(task, max_wait)
-        return role if ok else ""
+        remaining = None if max_wait is None else max(0.0, max_wait - (time.monotonic() - started))
+        ok, result = await wait_shared(task, remaining)
+        if not ok or not isinstance(result, tuple) or len(result) != 2:
+            return ""
+        role, published_entry = result
+        # An invalidation may happen after the fetch publishes but before this
+        # waiter resumes. Deliver only the exact snapshot that remains current.
+        if getattr(self, "_bot_role_cache", {}).get(cache_key) is not published_entry:
+            return ""
+        return role
 
     async def _get_prompt_bot_context(self, event, group_id: str) -> tuple:
         """Return cautious bot identity/role facts for prompt context only."""
@@ -427,22 +599,7 @@ class OneBotMixin:
             status = f"不支持 OneBot 管理接口（{platform}）" if platform else "平台/接口未知"
             return "未知", "未知", status
 
-        bot_id = ""
-        try:
-            getter = getattr(event, "get_self_id", None)
-            value = getter() if callable(getter) else None
-            if isinstance(value, (str, int)) and not isinstance(value, bool):
-                candidate = str(value).strip()
-                if candidate and candidate.casefold() not in {"none", "null", "nan", "0"}:
-                    bot_id = candidate
-        except Exception:
-            pass
-        if not bot_id:
-            cached = getattr(self, "_bot_uin_cache", 0)
-            if isinstance(cached, (str, int)) and not isinstance(cached, bool):
-                candidate = str(cached).strip()
-                if candidate and candidate.casefold() not in {"none", "null", "nan", "0"}:
-                    bot_id = candidate
+        bot_id = self._event_bot_id(event)
 
         role = "未知"
         try:
@@ -453,25 +610,35 @@ class OneBotMixin:
                 role = result
         except Exception as e:
             logger.debug(f"[GroupMgr] 提示上下文查询机器人群角色失败: {e}")
-        if not bot_id:
-            cached = getattr(self, "_bot_uin_cache", 0)
-            if isinstance(cached, (str, int)) and not isinstance(cached, bool):
-                candidate = str(cached).strip()
-                if candidate and candidate.casefold() not in {"none", "null", "nan", "0"}:
-                    bot_id = candidate
+        if not bot_id and client:
+            cached_identity = getattr(self, "_bot_uin_cache_by_client", {}).get(id(client))
+            if cached_identity and cached_identity[0] is client:
+                bot_id = str(cached_identity[1])
         return bot_id or "未知", role, "OneBot/兼容管理接口可用"
 
-    def _invalidate_bot_role(self, group_id=None) -> None:
+    def _invalidate_bot_role(self, group_id=None, scope=None) -> None:
         """机器人群角色变化后失效缓存；group_id 为空时清空全部。"""
         gid = str(group_id) if group_id else ""
-        self._bump_role_epoch("_bot_role_inflight", (lambda k: k == gid) if gid else None)
         cache = getattr(self, "_bot_role_cache", None)
-        if not cache:
-            return
-        if group_id:
-            cache.pop(str(group_id), None)
-        else:
-            cache.clear()
+        inflight = getattr(self, "_bot_role_inflight", None)
+        keys = set((cache or {}).keys()) | set((inflight or {}).keys())
+        if gid:
+            keys = {key for key in keys if key.endswith(f":{gid}")}
+        if scope:
+            keys = {key for key in keys if key.startswith(f"{scope}:")}
+        for key in keys:
+            if inflight is not None and key in inflight:
+                task = inflight.pop(key, None)
+                if task is not None and not task.done():
+                    retired = getattr(self, "_bot_role_retired_tasks", None)
+                    if retired is None:
+                        retired = self._bot_role_retired_tasks = set()
+                    retired.add(task)
+                    task.add_done_callback(retired.discard)
+                    task.cancel()
+            if cache is not None:
+                cache.pop(key, None)
+            getattr(self, "_bot_role_client_refs", {}).pop(key, None)
 
     async def _bot_can_moderate(self, event, group_id) -> bool:
         """机器人在该群能否执行撤回/禁言（Issue #89）。
@@ -483,8 +650,10 @@ class OneBotMixin:
         gid = str(group_id or "")
         if not gid or not self._cfg("moderation_require_bot_admin", True, group_id=gid):
             return True
+        client = self._normalize_action_client(getattr(event, "bot", None))
         role = await self._get_bot_group_role(
             event, gid, max_wait=self.BOT_ROLE_HOT_WAIT, allow_stale=True,
+            client=client,
         )
         if not role:
             return True
@@ -506,7 +675,9 @@ class OneBotMixin:
             )
         return False
 
-    async def _precheck_member_action(self, client, group_id, target_uid, action: str) -> Tuple[bool, str]:
+    async def _precheck_member_action(self, client, group_id, target_uid,
+                                      action: str, event=None,
+                                      fresh_bot_role=None) -> Tuple[bool, str]:
         """群成员操作前置校验：检查 bot 自身权限 + 目标角色，避免必然失败的调用。
 
         规则（OneBot/QQ 平台限制）：
@@ -518,19 +689,37 @@ class OneBotMixin:
         # 仅这些操作需要目标角色保护
         if action not in ("ban", "kick", "set_card", "set_title", "set_admin", "unset_admin"):
             return True, ""
-        bot_uin = await self._get_bot_uin(client)
-        bot_role = await self._get_role_by_id(client, group_id, bot_uin) if bot_uin else ""
+        bot_id = self._event_bot_id(event)
+        bot_role = fresh_bot_role
+        if bot_role is None:
+            bot_role = await self._get_bot_group_role(
+                event, group_id, max_wait=self.BOT_ROLE_ACTION_WAIT,
+                force=True, client=client, self_id=bot_id or None,
+            )
         if bot_role not in ("admin", "owner"):
+            if not bot_role:
+                return False, "暂时无法确认机器人在本群的最新角色，请稍后重试"
             return False, "机器人在该群不是管理员/群主，无法执行群管操作"
         # QQ 平台任免管理员仅群主可执行，bot 为普通管理员时调用必败，提前拦截并给准确文案
         if action in ("set_admin", "unset_admin") and bot_role != "owner":
             return False, "设置/取消管理员需要机器人为群主"
-        target_role = await self._get_role_by_id(client, group_id, target_uid)
+        target_role = await self._get_role_by_id(
+            client, group_id, target_uid,
+            self_id=bot_id if bot_id and self._event_platform_name(event) == "aiocqhttp" else None,
+        )
         if target_role == "owner":
             return False, "目标是群主，无法操作"
         if target_role == "admin" and bot_role != "owner":
             return False, "目标是管理员，机器人需为群主才能操作"
         return True, ""
+
+    async def _get_fresh_action_bot_role(self, client, group_id, event=None):
+        """Fresh, bounded role snapshot reusable within one batch operation."""
+        bot_id = self._event_bot_id(event)
+        return await self._get_bot_group_role(
+            event, group_id, max_wait=self.BOT_ROLE_ACTION_WAIT,
+            force=True, client=client, self_id=bot_id or None,
+        )
 
     def _shut_remain_seconds(self, item: dict) -> int:
         """统一解析 get_group_shut_list 条目的剩余禁言秒数（不同 OneBot 实现字段不同）。
@@ -669,9 +858,10 @@ class OneBotMixin:
         if not uid:
             return False, "用户QQ号格式无效", None, 0, 0
         if precheck_action:
-            ok_pre, pre_msg = await self._precheck_member_action(client, gid, uid, precheck_action)
+            ok_pre, pre_msg = await self._precheck_member_action(client, gid, uid, precheck_action, event=event)
             if not ok_pre:
                 return False, pre_msg, None, 0, 0
+            client = self._bind_action_client_to_event(event, client)
         return True, "", client, gid, uid
 
     async def _prepare_group_action(

@@ -1507,7 +1507,7 @@ function switchTab(tabName) {
     CURRENT_GROUP = null;
     CACHED_GROUP_ID = null;
     CURRENT_MEMBERS = [];
-    loadGroups(false);
+    loadGroups(false, true);
     loadAdmins();
   }
   if (tabName === 'records') { loadUsers(); loadLogs(); loadModerationReview(); }
@@ -1909,23 +1909,35 @@ async function loadGroupRankHistory(days, epoch) {
   c.innerHTML = html;
 }
 
-async function loadGroups(force) {
+async function loadGroups(force, refreshRoles) {
   var epoch = beginLoad('groups');
+  var roleEpoch = ++BOT_ROLE_LOAD_EPOCH;
+  BOT_GROUP_LIST_READY_EPOCH = 0;
   var grid = $('#groupGrid');
   if (!isCurrentLoad('groups', epoch)) return;
-  grid.innerHTML = '<p class="empty">加载中...</p>';
-  if (force) BOT_ROLES = {};
-  var res = await safeGet('groups', force ? { force: 1 } : undefined);
-  if (!isCurrentLoad('groups', epoch)) return;
+  if (force || refreshRoles) {
+    BOT_ROLES = {};
+    BOT_ROLE_INFLIGHT = {};
+    BOT_ROLE_SCOPE = '';
+    applyBotRoleBadges();
+  }
+  if (force) grid.innerHTML = '<p class="empty">加载中...</p>';
+  var res = await safeGet('groups', (force || refreshRoles) ? { force: 1 } : undefined);
+  if (!isCurrentLoad('groups', epoch) || roleEpoch !== BOT_ROLE_LOAD_EPOCH) return;
   if (isApiError(res) || !Array.isArray(res)) { grid.innerHTML = '<p class="empty">' + esc(payloadFailure(res, '群列表')) + '</p>'; return; }
   if (res && res._api_meta && res._api_meta.message) toast(res._api_meta.message, res._api_meta.stale ? 'warning' : 'info');
+  BOT_ROLE_SCOPE = res.length && res[0].role_scope ? String(res[0].role_scope) : '';
   CONFIG._groups = res;
-  renderGroups(res);
+  BOT_GROUP_LIST_READY_EPOCH = roleEpoch;
+  renderGroups(res, roleEpoch, !!(force || refreshRoles));
 }
 
 /* Issue #89：在群卡片上标出机器人在该群的身份。普通成员无法撤回/禁言，
    自动审核会被跳过，需要在这里一眼看出来。 */
 var BOT_ROLES = {};
+var BOT_ROLE_LOAD_EPOCH = 0;
+var BOT_GROUP_LIST_READY_EPOCH = 0;
+var BOT_ROLE_SCOPE = '';
 var BOT_ROLE_CHUNK = 30;
 // 正在请求中的群：搜索框每次输入都会重新渲染群卡片，没有这个标记会对同一批群
 // 反复发起 bot_roles 请求，每次都让后端逐群查询协议端，叠加起来拖慢整个 AstrBot。
@@ -1935,6 +1947,8 @@ function botRoleBadge(role) {
   if (role === 'owner') return '<span class="group-badge badge-white" data-bot-role="owner">机器人:群主</span>';
   if (role === 'admin') return '<span class="group-badge badge-white" data-bot-role="admin">机器人:管理员</span>';
   if (role === 'member') return '<span class="group-badge badge-black" data-bot-role="member" title="机器人不是管理员，无法撤回或禁言，该群自动审核已跳过">机器人非管理</span>';
+  if (role === 'unknown') return '<span class="group-badge" data-bot-role="unknown" title="尚未确认机器人在该群的 QQ 角色">机器人身份未知</span>';
+  if (role === 'pending') return '<span class="group-badge" data-bot-role="pending">机器人角色查询中</span>';
   return '';
 }
 
@@ -1942,46 +1956,75 @@ function applyBotRoleBadges() {
   $$('.group-card[data-gid]').forEach(function(card) {
     var role = BOT_ROLES[card.dataset.gid];
     var meta = card.querySelector('.group-meta');
-    if (!meta || !role || meta.querySelector('[data-bot-role]')) return;
+    if (!meta) return;
+    var current = meta.querySelector('[data-bot-role]');
+    if (current && current.dataset.botRole === role) return;
+    meta.querySelectorAll('[data-bot-role]').forEach(function(badge) { badge.remove(); });
+    if (!role) return;
     var html = botRoleBadge(role);
     if (html) meta.insertAdjacentHTML('beforeend', html);
   });
 }
 
-async function fillBotRoles(groupIds, isRetry) {
+async function fillBotRoles(groupIds, isRetry, force, roleEpoch, roleScope) {
+  roleEpoch = roleEpoch || BOT_ROLE_LOAD_EPOCH;
+  roleScope = roleScope === undefined ? BOT_ROLE_SCOPE : roleScope;
+  if (roleEpoch !== BOT_ROLE_LOAD_EPOCH || BOT_GROUP_LIST_READY_EPOCH !== roleEpoch || roleScope !== BOT_ROLE_SCOPE) return;
   var todo = groupIds.filter(function(gid) {
     if (BOT_ROLE_INFLIGHT[gid]) return false;
     var r = BOT_ROLES[gid];
     // pending/unknown 只在定时重试时补查，普通重渲染不重复请求
-    return !r || (isRetry && (r === 'pending' || r === 'unknown'));
+    return !!force || !r || (isRetry && (r === 'pending' || r === 'unknown'));
   });
   applyBotRoleBadges();
   var pending = [];
-  for (var i = 0; i < todo.length; i += BOT_ROLE_CHUNK) {
-    var chunk = todo.slice(i, i + BOT_ROLE_CHUNK);
-    chunk.forEach(function(gid) { BOT_ROLE_INFLIGHT[gid] = true; });
-    var res;
-    try {
-      res = await safeGet('bot_roles', { group_ids: chunk.join(',') });
-    } finally {
-      chunk.forEach(function(gid) { delete BOT_ROLE_INFLIGHT[gid]; });
+  var roleScopeForLoad = roleScope;
+  var requestInflight = BOT_ROLE_INFLIGHT;
+  var inflightToken = { epoch: roleEpoch, scope: roleScopeForLoad };
+  // Reserve every group synchronously before the first await, so a search
+  // render cannot start a second sweep for later chunks in this same epoch.
+  todo.forEach(function(gid) { requestInflight[gid] = inflightToken; });
+  try {
+    for (var i = 0; i < todo.length; i += BOT_ROLE_CHUNK) {
+      if (roleEpoch !== BOT_ROLE_LOAD_EPOCH || BOT_GROUP_LIST_READY_EPOCH !== roleEpoch || roleScopeForLoad !== BOT_ROLE_SCOPE) return;
+      var chunk = todo.slice(i, i + BOT_ROLE_CHUNK);
+      var res;
+      try {
+        res = await safeGet('bot_roles', {
+          group_ids: chunk.join(','),
+          force: force ? 1 : 0,
+          role_scope: roleScopeForLoad
+        });
+      } catch (_err) { res = null; }
+      if (roleEpoch !== BOT_ROLE_LOAD_EPOCH || BOT_GROUP_LIST_READY_EPOCH !== roleEpoch || roleScopeForLoad !== BOT_ROLE_SCOPE) return;
+      if (isApiError(res) || !res || typeof res !== 'object') {
+        chunk.forEach(function(gid) { BOT_ROLES[gid] = 'unknown'; });
+        applyBotRoleBadges();
+        continue;
+      }
+      chunk.forEach(function(gid) {
+        var role = res[gid];
+        BOT_ROLES[gid] = (role === 'owner' || role === 'admin' || role === 'member' || role === 'pending') ? role : 'unknown';
+        if (BOT_ROLES[gid] === 'pending') pending.push(gid);
+      });
+      applyBotRoleBadges();
     }
-    if (isApiError(res) || !res || typeof res !== 'object') continue;
-    chunk.forEach(function(gid) {
-      var role = res[gid];
-      if (!role) return;
-      BOT_ROLES[gid] = role;
-      if (role === 'pending') pending.push(gid);
+  } finally {
+    todo.forEach(function(gid) {
+      if (requestInflight[gid] === inflightToken) delete requestInflight[gid];
     });
-    applyBotRoleBadges();
   }
   // 后端超时未返回的群在后台继续查询，稍后重试一次即可命中缓存
   if (pending.length && !isRetry) {
-    setTimeout(function() { fillBotRoles(pending, true); }, 6000);
+    setTimeout(function() {
+      if (roleEpoch === BOT_ROLE_LOAD_EPOCH && BOT_GROUP_LIST_READY_EPOCH === roleEpoch && roleScopeForLoad === BOT_ROLE_SCOPE && $('#tab-groups').classList.contains('active')) {
+        fillBotRoles(pending, true, false, roleEpoch, roleScopeForLoad);
+      }
+    }, 6000);
   }
 }
 
-function renderGroups(groups) {
+function renderGroups(groups, roleEpoch, forceRoles) {
   var grid = $('#groupGrid');
   var keyword = ($('#searchGroupInput') && $('#searchGroupInput').value || '').toLowerCase().trim();
   var filtered = groups;
@@ -2018,7 +2061,7 @@ function renderGroups(groups) {
       openMemberPanel(card.dataset.gid);
     });
   });
-  fillBotRoles(filtered.map(function(g) { return String(g.group_id); }));
+  fillBotRoles(filtered.map(function(g) { return String(g.group_id); }), false, forceRoles, roleEpoch);
 
   $$('[data-action]', grid).forEach(function(btn) {
     btn.addEventListener('click', async function(e) {

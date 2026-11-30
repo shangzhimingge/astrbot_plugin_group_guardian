@@ -59,10 +59,12 @@ class _Client:
         self.delay = delay
         self.fail = fail
         self.calls = {}
+        self.requests = []
 
     async def call_action(self, action, **kwargs):
         self.calls[action] = self.calls.get(action, 0) + 1
-        role = self.role  # 按发起时刻的状态应答，模拟查询期间角色才发生变化
+        self.requests.append((action, kwargs.copy()))
+        role = getattr(self, "roles_by_self_id", {}).get(str(kwargs.get("self_id", "")), self.role)
         if self.delay:
             await asyncio.sleep(self.delay)
         if action == "get_login_info":
@@ -114,6 +116,7 @@ class _Storage:
 class _Host(onebot.OneBotMixin, utilities.UtilitiesMixin):
     def __init__(self, client):
         self._client = client
+        self._bot_uin_cache_by_client = {id(client): (client, 999, time.time())}
         self._storage = _Storage()
         self._admin_role_cache = {}
         self._admin_role_cache_ttl = 30.0
@@ -169,6 +172,59 @@ class SingleFlightTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BotRoleHotPathTests(unittest.IsolatedAsyncioTestCase):
+    async def test_forced_role_lookup_bypasses_positive_cache_and_stale_fallback(self):
+        client = _Client(role="member", delay=0.001)
+        host = _Host(client)
+        cache_key = f"{host._role_scope_key(client, '999')}:123"
+        host._bot_role_cache = {cache_key: ("admin", time.time(), host.BOT_ROLE_CACHE_TTL)}
+
+        role = await host._get_bot_group_role(
+            None, "123", force=True, allow_stale=True, client=client, self_id="999"
+        )
+
+        self.assertEqual(role, "member")
+        calls = [kwargs for action, kwargs in client.requests if action == "get_group_member_info"]
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]["no_cache"])
+
+    async def test_same_transport_roles_are_isolated_and_routed_by_event_self_id(self):
+        client = _Client(role="member")
+        client.roles_by_self_id = {"9001": "admin", "9002": "member"}
+        host = _Host(client)
+
+        class Event:
+            def __init__(self, bot_id):
+                self.bot_id, self.bot = bot_id, client
+            def get_self_id(self): return self.bot_id
+            def get_platform_name(self): return "aiocqhttp"
+
+        roles = [
+            await host._get_bot_group_role(Event(bot_id), "123", force=True)
+            for bot_id in ("9001", "9002")
+        ]
+        self.assertEqual(roles, ["admin", "member"])
+        requests = [kwargs for action, kwargs in client.requests if action == "get_group_member_info"]
+        self.assertEqual([kwargs["self_id"] for kwargs in requests], ["9001", "9002"])
+        self.assertTrue(all(kwargs["no_cache"] for kwargs in requests))
+
+    async def test_snowluma_missing_member_sentinel_is_unknown(self):
+        class SentinelClient:
+            async def call_action(self, action, **kwargs):
+                return {"role": "member", "nickname": "", "card": "", "is_robot": False,
+                        "sex": "unknown", "age": 0, "join_time": 0, "last_sent_time": 0,
+                        "level": "0", "title": "", "shut_up_timestamp": 0}
+        host = _Host(SentinelClient())
+        role = await host._get_role_by_id(SentinelClient(), "123", "999", no_cache=True)
+        self.assertEqual(role, "")
+
+    async def test_scoped_client_unwrap_does_not_touch_dynamic_action_attributes(self):
+        class DynamicApiClient:
+            def __getattr__(self, name):
+                return lambda *args, **kwargs: (name, kwargs)
+        client = DynamicApiClient()
+        bound = onebot._SelfIdBoundActionClient(client, "9001")
+        self.assertIs(onebot.OneBotMixin._normalize_action_client(bound), client)
+
     async def test_concurrent_messages_issue_one_lookup(self):
         client = _Client(role="admin", delay=0.02)
         host = _Host(client)
@@ -189,7 +245,8 @@ class BotRoleHotPathTests(unittest.IsolatedAsyncioTestCase):
     async def test_expired_cache_returns_stale_role_and_refreshes_once(self):
         client = _Client(role="admin", delay=0.05)
         host = _Host(client)
-        host._bot_role_cache = {"123": ("member", time.time() - 1000, 300.0)}
+        cache_key = f"{host._role_scope_key(client, '999')}:123"
+        host._bot_role_cache = {cache_key: ("member", time.time() - 21, host.BOT_ROLE_CACHE_TTL)}
         started = time.perf_counter()
         results = await asyncio.gather(*[host._bot_can_moderate(None, "123") for _ in range(5)])
         self.assertLess(time.perf_counter() - started, 0.04)
@@ -207,8 +264,8 @@ class BotRoleHotPathTests(unittest.IsolatedAsyncioTestCase):
         host._invalidate_bot_role("123")
         client.role = "admin"
         client.release.set()
-        self.assertEqual(await task, "member")
-        self.assertNotIn("123", host._bot_role_cache)
+        self.assertEqual(await task, "")
+        self.assertNotIn(f"{host._role_scope_key(client, '999')}:123", host._bot_role_cache)
         self.assertEqual(await host._get_bot_group_role(None, "123"), "admin")
 
     async def test_web_lookup_waits_for_result(self):
