@@ -160,6 +160,7 @@ class _Harness(web.WebMixin, utils.UtilitiesMixin):
         self._storage = _Storage(configured)
         self._web_group_cache = {"ts": 0.0, "data": []}
         self._web_member_cache = {}
+        self._web_bot_role_scopes = {}
         self._moderation_logs = []
         self._group_white_set = set()
         self._group_black_set = set()
@@ -190,6 +191,39 @@ class _Harness(web.WebMixin, utils.UtilitiesMixin):
 
 
 class WebDataRequestTests(unittest.IsolatedAsyncioTestCase):
+    async def test_group_refresh_resolves_identity_before_routed_list_and_scope(self):
+        harness = _Harness({"status": "ok", "retcode": 0, "data": [
+            {"group_id": 123, "group_name": "fresh", "member_count": 4},
+        ]})
+        resolutions = []
+
+        async def resolve(_event, client, **kwargs):
+            resolutions.append((client, kwargs))
+            return client, "91002", "transport:bot:91002"
+
+        harness._resolve_bot_role_scope = resolve
+        web.quart_request = _Request({"force": "1"})
+        result = await harness._web_get_groups()
+
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(resolutions[0][1]["refresh_identity"], True)
+        list_calls = [kwargs for action, kwargs in harness.client.calls if action == "get_group_list"]
+        self.assertEqual(list_calls, [{"self_id": "91002"}])
+        self.assertTrue(result["data"][0]["role_scope"])
+
+    async def test_expired_web_role_scope_returns_unknown_without_fallback(self):
+        harness = _Harness()
+        harness._web_bot_role_scopes = {
+            "expired": (0.0, harness.client, "91002", {"123"}),
+        }
+        web.quart_request = _Request({"group_ids": "123", "role_scope": "expired", "force": "1"})
+
+        result = await harness._web_get_bot_roles()
+
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["data"], {"123": "unknown"})
+        self.assertEqual(harness.client.calls, [])
+
     def setUp(self):
         web.jsonify = lambda payload: payload
         web.quart_request = _Request()
@@ -408,6 +442,7 @@ class WebDataRequestTests(unittest.IsolatedAsyncioTestCase):
             "is_black": False,
             "has_config": False,
             "today_blocked": 0,
+            "role_scope": "",
         }])
 
     def test_web_list_checker_matches_message_list_extractor(self):

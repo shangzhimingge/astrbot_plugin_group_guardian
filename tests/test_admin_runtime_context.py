@@ -138,8 +138,16 @@ class Event:
 
 class RuntimePromptTests(unittest.IsolatedAsyncioTestCase):
     def host(self, role="member", identity=200, platform="aiocqhttp", bot=None):
+        if bot is None and platform == "aiocqhttp":
+            bot = ActionClient(role)
         h = object.__new__(main.Main)
-        h._admin_role_cache, h._bot_role_cache = {}, {"100": (role, time.time(), 300)}
+        h._admin_role_cache, h._bot_role_cache = {}, {}
+        h._client = bot
+        h._bot_uin_cache_by_client = {id(bot): (bot, identity, time.time())} if bot else {}
+        if bot:
+            h._bot_role_cache[f"{h._role_scope_key(bot, str(identity))}:100"] = (
+                role, time.time(), h.BOT_ROLE_CACHE_TTL
+            )
         h._bot_uin_cache, h.config = 0, {"disclaimer_agreed": True}
         h._group_white_set, h._group_black_set = set(), set()
         h._storage = types.SimpleNamespace(is_group_admin_blocked=lambda *a: False)
@@ -199,7 +207,8 @@ class RuntimePromptTests(unittest.IsolatedAsyncioTestCase):
         req = types.SimpleNamespace(extra_user_content_parts=None, system_prompt="existing")
         await main.Main.inject_group_guardian_prompt(h, ev, req)
         self.assertTrue(req.system_prompt.startswith("existing\n\n<group_guardian_runtime>"))
-        self.assertEqual(h._bot_role_cache["100"][0], "member")  # fresh cache satisfies lookup
+        key = f"{h._role_scope_key(ev.bot, '200')}:100"
+        self.assertEqual(h._bot_role_cache[key][0], "member")  # fresh cache satisfies lookup
 
     async def test_expired_role_timeout_and_protocol_error_are_unknown(self):
         old_wait = onebot.OneBotMixin.BOT_ROLE_HOT_WAIT
@@ -207,7 +216,7 @@ class RuntimePromptTests(unittest.IsolatedAsyncioTestCase):
         try:
             client = ActionClient("admin", delay=0.05)
             h, ev = self.host("owner", 200, bot=client)
-            h._bot_role_cache["100"] = ("owner", time.time() - 400, 300)
+            h._bot_role_cache[f"{h._role_scope_key(client, '200')}:100"] = ("owner", time.time() - 400, 300)
             h._bot_uin_cache = 200
             req = types.SimpleNamespace(extra_user_content_parts=[])
             await main.Main.inject_group_guardian_prompt(h, ev, req)
@@ -218,7 +227,7 @@ class RuntimePromptTests(unittest.IsolatedAsyncioTestCase):
             failed = ActionClient("owner", fail=True)
             h, ev = self.host("member", 200, bot=failed)
             h._bot_uin_cache = 200
-            h._bot_role_cache["100"] = ("member", time.time() - 400, 300)
+            h._bot_role_cache[f"{h._role_scope_key(failed, '200')}:100"] = ("member", time.time() - 400, 300)
             req = types.SimpleNamespace(extra_user_content_parts=[])
             await main.Main.inject_group_guardian_prompt(h, ev, req)
             self.assertIn("机器人在本群最近确认的 QQ 角色: 未知", req.extra_user_content_parts[0].text)

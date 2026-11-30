@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import re
+import secrets
 import sqlite3
 import time
 from collections import deque
@@ -1791,9 +1792,18 @@ class WebMixin:
     BOT_ROLES_MAX_GROUPS = 30
     BOT_ROLES_DEADLINE = 8.0
     BOT_ROLES_CONCURRENCY = 4
+    BOT_ROLE_MAX_BACKGROUND = 60
+    BOT_ROLE_SCOPE_MAX = 8
+    BOT_ROLE_SCOPE_TTL = 120.0
 
     async def _web_get_bot_roles(self):
         try:
+            force = str(quart_request.args.get("force", "")).strip().lower() in ("1", "true", "yes")
+            scope_token = str(quart_request.args.get("role_scope", "") or "")
+            has_scope_token = "role_scope" in quart_request.args
+            scope_entry = (getattr(self, "_web_bot_role_scopes", {}) or {}).get(scope_token)
+            if scope_entry and time.time() - scope_entry[0] > self.BOT_ROLE_SCOPE_TTL:
+                scope_entry = None
             raw = str(quart_request.args.get("group_ids", "") or "")
             group_ids = []
             for part in re.split(r"[\s,，]+", raw):
@@ -1804,33 +1814,55 @@ class WebMixin:
                     break
             if not group_ids:
                 return jsonify({"status": "success", "data": {}})
-            semaphore = asyncio.Semaphore(self.BOT_ROLES_CONCURRENCY)
+            if has_scope_token and not scope_entry:
+                return jsonify({"status": "success", "data": {gid: "unknown" for gid in group_ids}})
+            out_of_scope_ids = []
+            if scope_entry:
+                _ts, scoped_client, scoped_bot_id, scoped_groups = scope_entry
+                out_of_scope_ids = [gid for gid in group_ids if gid not in scoped_groups]
+                group_ids = [gid for gid in group_ids if gid in scoped_groups]
+                client = scoped_client
+                bot_id = scoped_bot_id
+            else:
+                client = bot_id = None
+            semaphore = getattr(self, "_bot_role_web_semaphore", None)
+            if semaphore is None:
+                semaphore = self._bot_role_web_semaphore = asyncio.Semaphore(self.BOT_ROLES_CONCURRENCY)
+            task_refs = getattr(self, "_bot_role_tasks", None)
+            if task_refs is None:
+                task_refs = self._bot_role_tasks = set()
+            remaining_slots = max(0, self.BOT_ROLE_MAX_BACKGROUND - len(task_refs))
+            scheduled_group_ids = group_ids[:remaining_slots]
+            skipped_group_ids = group_ids[remaining_slots:]
 
             async def query(gid):
                 async with semaphore:
-                    return gid, await self._get_bot_group_role(None, gid)
+                    return gid, await self._get_bot_group_role(
+                        None, gid, force=force, client=client, self_id=bot_id,
+                        allow_stale=False,
+                    )
 
-            tasks = [asyncio.ensure_future(query(gid)) for gid in group_ids]
-            done, pending = await asyncio.wait(tasks, timeout=self.BOT_ROLES_DEADLINE)
+            tasks = [asyncio.ensure_future(query(gid)) for gid in scheduled_group_ids]
+            for task in tasks:
+                task_refs.add(task)
+                task.add_done_callback(task_refs.discard)
+            done, pending = (
+                await asyncio.wait(tasks, timeout=self.BOT_ROLES_DEADLINE)
+                if tasks else (set(), set())
+            )
             # 超时未完成的查询不取消：让它们在后台跑完并写入角色缓存，下次刷新即可命中。
             # 必须持有引用，否则事件循环只保留弱引用，任务可能被提前回收。
-            if pending:
-                keep = getattr(self, "_bot_role_tasks", None)
-                if keep is None:
-                    keep = set()
-                    self._bot_role_tasks = keep
-                for task in pending:
-                    keep.add(task)
-                    task.add_done_callback(keep.discard)
-            roles = {}
+            roles = {gid: "unknown" for gid in out_of_scope_ids}
             for task in done:
                 try:
                     gid, role = task.result()
                 except Exception:
                     continue
-                roles[gid] = role or "unknown"
+                roles[gid] = role if role in ("owner", "admin", "member") else "unknown"
             for gid in group_ids:
                 roles.setdefault(gid, "pending")
+            for gid in skipped_group_ids:
+                roles[gid] = "unknown"
             return jsonify({"status": "success", "data": roles})
         except Exception as e:
             return jsonify({"status": "error", "message": str(e)})
@@ -1852,11 +1884,23 @@ class WebMixin:
                 self._store_web_group_snapshot(now, fallback, stale=True)
                 return jsonify({"status": "success", "data": fallback, "stale": True, "message": "无法获取QQ客户端，已显示本地配置群"})
             return jsonify({"status": "error", "message": "无法获取QQ客户端，请确保已连接"})
+        # Resolve a fresh login identity before asking for groups so the group
+        # list and subsequent per-group roles use the same account on a shared
+        # CQHttp transport. If the transport cannot resolve one safely, the
+        # groups remain visible but their role scope is deliberately unknown.
+        scoped_client, scoped_bot_id = None, ""
+        resolver = getattr(self, "_resolve_bot_role_scope", None)
+        if callable(resolver):
+            try:
+                scoped_client, scoped_bot_id, _scope = await resolver(
+                    None, client, max_wait=2.0, refresh_identity=True
+                )
+            except Exception as exc:
+                logger.debug(f"[GroupMgr] WebUI 无法确定群列表所属 bot: {exc!r}")
         try:
-            # OneBot 11 defines no parameters for get_group_list.  `force`
-            # bypasses this plugin's snapshot cache; sending no_cache here
-            # makes standard aiocqhttp adapters reject an otherwise valid call.
-            group_kwargs = {}
+            # `self_id` is an SDK routing extension (not OneBot no_cache), used
+            # only after the matching client returned a fresh login identity.
+            group_kwargs = {"self_id": str(scoped_bot_id)} if scoped_client is client and scoped_bot_id else {}
             result = self._normalize_onebot_web_result(
                 await self._call_onebot_web(
                     client, 'get_group_list', timeout=8.0, **group_kwargs
@@ -1904,6 +1948,21 @@ class WebMixin:
                     "has_config": gid in configured_set,
                     "today_blocked": today_blocked_map.get(gid, 0),
                 })
+            scope_token = ""
+            if scoped_client and scoped_bot_id:
+                scopes = getattr(self, "_web_bot_role_scopes", None)
+                if scopes is None:
+                    scopes = self._web_bot_role_scopes = {}
+                if len(scopes) >= self.BOT_ROLE_SCOPE_MAX:
+                    scopes.pop(next(iter(scopes)))
+                for token, entry in list(scopes.items()):
+                    if time.time() - entry[0] > self.BOT_ROLE_SCOPE_TTL:
+                        scopes.pop(token, None)
+                scope_token = secrets.token_urlsafe(18)
+                scopes[scope_token] = (time.time(), scoped_client, scoped_bot_id,
+                                       {item["group_id"] for item in enriched})
+            for item in enriched:
+                item["role_scope"] = scope_token
             self._store_web_group_snapshot(now, enriched)
             return jsonify({"status": "success", "data": enriched})
         except asyncio.TimeoutError:

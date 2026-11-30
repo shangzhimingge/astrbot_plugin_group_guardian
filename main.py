@@ -118,10 +118,10 @@ class Main(ModerationMixin, ModerationReviewMixin, AntiFloodMixin, AppealMixin, 
         # WebUI 触发的一次性后台任务（立即学习挖掘、机器人角色补查）此前卸载时不取消，
         # 热重载后会在旧实例上继续跑、写旧状态。这里统一取消并等待收尾。
         adhoc = []
-        for attr in ("_learn_adhoc_tasks", "_bot_role_tasks"):
+        for attr in ("_learn_adhoc_tasks", "_bot_role_tasks", "_bot_role_retired_tasks"):
             adhoc.extend(getattr(self, attr, None) or ())
         # 热路径查询合并（single_flight）中尚未完成的协议端查询
-        for attr in ("_bot_role_inflight", "_member_role_inflight", "_official_bot_inflight"):
+        for attr in ("_bot_role_inflight", "_bot_uin_inflight", "_member_role_inflight", "_official_bot_inflight"):
             adhoc.extend((getattr(self, attr, None) or {}).values())
         for task in adhoc:
             if not task.done():

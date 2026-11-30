@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import sys
 import types
+import time
 import unittest
 from pathlib import Path
 
@@ -101,6 +102,7 @@ class _OneBotHarness(onebot.OneBotMixin, utilities.UtilitiesMixin):
         self._admin_role_cache = {}
         self._admin_role_cache_ttl = 10
         self._bot_uin_cache = 0
+        self._bot_uin_cache_by_client = {id(client): (client, 999, time.time())}
         self.require_admin = require_admin
 
     async def _get_client(self, event=None):
@@ -175,7 +177,8 @@ class BotRoleTests(unittest.IsolatedAsyncioTestCase):
         client = _RoleClient(role_fails=True)
         harness = _OneBotHarness(client)
         await harness._get_bot_group_role(object(), "100")
-        role, _ts, ttl = harness._bot_role_cache["100"]
+        cache_key = f"{harness._role_scope_key(client, '999')}:100"
+        role, _ts, ttl = harness._bot_role_cache[cache_key]
         self.assertEqual(role, "")
         self.assertEqual(ttl, harness.BOT_ROLE_FAIL_TTL)
         self.assertLess(harness.BOT_ROLE_FAIL_TTL, harness.BOT_ROLE_CACHE_TTL)
