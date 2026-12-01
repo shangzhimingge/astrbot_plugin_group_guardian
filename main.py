@@ -121,7 +121,7 @@ class Main(ModerationMixin, ModerationReviewMixin, AntiFloodMixin, AppealMixin, 
         for attr in ("_learn_adhoc_tasks", "_bot_role_tasks", "_bot_role_retired_tasks"):
             adhoc.extend(getattr(self, attr, None) or ())
         # 热路径查询合并（single_flight）中尚未完成的协议端查询
-        for attr in ("_bot_role_inflight", "_bot_uin_inflight", "_member_role_inflight", "_official_bot_inflight"):
+        for attr in ("_bot_role_inflight", "_bot_uin_inflight", "_web_bot_role_probe_inflight", "_member_role_inflight", "_official_bot_inflight"):
             adhoc.extend((getattr(self, attr, None) or {}).values())
         for task in adhoc:
             if not task.done():
@@ -708,6 +708,7 @@ class Main(ModerationMixin, ModerationReviewMixin, AntiFloodMixin, AppealMixin, 
             raw = self._get_raw_event(event) or {}
             self._invalidate_bot_role(raw.get("group_id"))
             self._invalidate_member_roles(raw.get("group_id"))
+            self._record_web_bot_role_change(event, raw.get("group_id"))
         except Exception as e:
             logger.debug(f"[GroupMgr] 失效机器人角色缓存失败: {e}")
         try:

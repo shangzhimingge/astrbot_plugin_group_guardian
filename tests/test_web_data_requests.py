@@ -4,8 +4,10 @@ import asyncio
 import importlib.util
 import json
 import sys
+import time
 import types
 import unittest
+from collections import deque
 from pathlib import Path
 
 
@@ -161,6 +163,10 @@ class _Harness(web.WebMixin, utils.UtilitiesMixin):
         self._web_group_cache = {"ts": 0.0, "data": []}
         self._web_member_cache = {}
         self._web_bot_role_scopes = {}
+        self._web_bot_role_probe_cache = {}
+        self._web_bot_role_probe_inflight = {}
+        self._web_bot_role_journal = deque(maxlen=128)
+        self._web_bot_role_revision = 0
         self._moderation_logs = []
         self._group_white_set = set()
         self._group_black_set = set()
@@ -191,6 +197,107 @@ class _Harness(web.WebMixin, utils.UtilitiesMixin):
 
 
 class WebDataRequestTests(unittest.IsolatedAsyncioTestCase):
+    def test_group_admin_notice_is_scoped_decimal_and_clears_auto_confirmation(self):
+        harness = _Harness()
+        client = harness.client
+        harness._normalize_action_client = lambda candidate: candidate
+        harness._event_bot_id = lambda event: event.bot_id
+        cache_key = f"client:{id(client)}:bot:91002:123"
+        harness._bot_role_auto_checked = {cache_key: ("admin", time.monotonic())}
+        event = types.SimpleNamespace(bot=client, bot_id="91002")
+
+        harness._record_web_bot_role_change(event, "00123")
+        harness._record_web_bot_role_change(event, "not-a-group")
+
+        self.assertEqual(harness._web_bot_role_revision, 1)
+        self.assertEqual(list(harness._web_bot_role_journal)[0][1:4], (client, "91002", "123"))
+        self.assertNotIn(cache_key, harness._bot_role_auto_checked)
+
+    async def test_role_change_probe_renews_same_scope_and_returns_shared_notice_cursor(self):
+        harness = _Harness()
+        client = harness.client
+        groups = {"123", "456"}
+        harness._web_bot_role_scopes = {"scope-a": (time.monotonic() - 60, client, "91002", groups)}
+        harness._web_bot_role_revision = 7
+        harness._web_bot_role_journal = deque([
+            (7, client, "91002", "123", time.monotonic()),
+            (6, client, "99999", "456", time.monotonic()),
+        ], maxlen=128)
+        calls = []
+
+        async def call(_client, action, _name="", **kwargs):
+            calls.append((action, kwargs))
+            return True, {"user_id": 91002}, ""
+
+        harness._call_group_api_result = call
+        web.quart_request = _Request({"role_scope": "scope-a", "since": "6"})
+        result = await harness._web_get_bot_role_changes()
+
+        self.assertEqual(result.get("data"), {
+            "state": "ready", "revision": 7, "group_ids": ["123"], "overflow": False,
+        }, result)
+        self.assertEqual(calls, [("get_login_info", {})])
+        self.assertEqual(harness._web_bot_role_scopes["scope-a"][1:], (client, "91002", groups))
+        self.assertGreater(harness._web_bot_role_scopes["scope-a"][0], 0)
+
+    async def test_healthy_scope_lease_refreshes_without_group_or_member_rescan(self):
+        harness = _Harness()
+        client = harness.client
+        groups = {"123", "456"}
+        harness._web_bot_role_scopes = {"scope-a": (time.monotonic() - 119, client, "91002", groups)}
+        async def call(_client, _action, _name="", **_kwargs):
+            return True, {"user_id": 91002}, ""
+        harness._call_group_api_result = call
+        web.quart_request = _Request({"role_scope": "scope-a", "since": "0"})
+
+        first = await harness._web_get_bot_role_changes()
+        second = await harness._web_get_bot_role_changes()
+
+        self.assertEqual(first["data"]["state"], "ready")
+        self.assertEqual(second["data"]["state"], "ready")
+        self.assertEqual(harness._web_bot_role_scopes["scope-a"][1:], (client, "91002", groups))
+        self.assertEqual(client.calls, [])  # No group/member-list fetch occurs on status renewal.
+
+    async def test_role_change_probe_reports_switch_and_expired_cursor_without_hints(self):
+        harness = _Harness()
+        client = harness.client
+        harness._web_bot_role_scopes = {"scope-a": (time.monotonic(), client, "91002", {"123"})}
+        harness._web_bot_role_revision = 3
+        async def call(_client, _action, _name="", **_kwargs):
+            return True, {"user_id": 91003}, ""
+        harness._call_group_api_result = call
+        web.quart_request = _Request({"role_scope": "scope-a", "since": "2"})
+        changed = await harness._web_get_bot_role_changes()
+        self.assertEqual(changed.get("data", {}).get("state"), "scope_changed", changed)
+        self.assertEqual(changed.get("data", {}).get("group_ids"), [], changed)
+        web.quart_request = _Request({"role_scope": "scope-a", "since": "4"})
+        future = await harness._web_get_bot_role_changes()
+        self.assertEqual(future["data"]["state"], "expired")
+        self.assertEqual(future["data"]["group_ids"], [])
+
+    async def test_automatic_role_budget_is_shared_by_scope_and_defers_excess(self):
+        harness = _Harness()
+        client = harness.client
+        harness._web_bot_role_scopes = {
+            "scope-a": (time.monotonic(), client, "91002", {"123", "124", "125", "126"}),
+            "scope-b": (time.monotonic(), client, "91002", {"123", "124", "125", "126"}),
+        }
+        harness._role_scope_key = lambda transport, bot_id: f"client:{id(transport)}:bot:{bot_id}"
+        calls = []
+        async def role(_event, gid, **_kwargs):
+            calls.append(gid)
+            return "admin"
+        harness._get_bot_group_role = role
+
+        web.quart_request = _Request({"role_scope": "scope-a", "group_ids": "123,124", "auto": "1", "priority": "fallback"})
+        first = await harness._web_get_bot_roles()
+        web.quart_request = _Request({"role_scope": "scope-b", "group_ids": "125,126", "auto": "1", "priority": "fallback"})
+        second = await harness._web_get_bot_roles()
+
+        self.assertEqual(first["data"], {"123": "admin", "124": "admin"})
+        self.assertEqual(second["data"], {"125": "deferred", "126": "deferred"})
+        self.assertEqual(calls, ["123", "124"])
+
     async def test_group_refresh_resolves_identity_before_routed_list_and_scope(self):
         harness = _Harness({"status": "ok", "retcode": 0, "data": [
             {"group_id": 123, "group_name": "fresh", "member_count": 4},
@@ -210,6 +317,30 @@ class WebDataRequestTests(unittest.IsolatedAsyncioTestCase):
         list_calls = [kwargs for action, kwargs in harness.client.calls if action == "get_group_list"]
         self.assertEqual(list_calls, [{"self_id": "91002"}])
         self.assertTrue(result["data"][0]["role_scope"])
+
+    async def test_changed_account_list_failure_never_restores_old_scope_snapshot(self):
+        for failure in (asyncio.TimeoutError(), RuntimeError("new bot list failed")):
+            with self.subTest(failure=type(failure).__name__):
+                harness = _Harness()
+                harness.client.error = failure
+                old_client = _Client({"status": "ok", "retcode": 0, "data": []})
+                old_snapshot = [{"group_id": "111", "group_name": "old account", "role_scope": "old"}]
+                harness._web_group_cache = {
+                    "ts": time.time(), "data": old_snapshot, "_stale": False, "role_scope": "old",
+                }
+                harness._web_bot_role_scopes = {
+                    "old": (time.monotonic(), old_client, "91001", {"111"}),
+                }
+                async def resolve(_event, _client, **_kwargs):
+                    return harness.client, "91002", "new-scope"
+                harness._resolve_bot_role_scope = resolve
+                web.quart_request = _Request({"force": "1", "role_scope": "old"})
+
+                result = await harness._web_get_groups()
+
+                self.assertEqual(result["status"], "success")
+                self.assertEqual(result["data"], [])
+                self.assertEqual(result["role_scope"], "")
 
     async def test_expired_web_role_scope_returns_unknown_without_fallback(self):
         harness = _Harness()
@@ -891,6 +1022,7 @@ class WebDataRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(context.calls), 80)
         self.assertFalse(any(path.endswith("/providers") for path, *_ in context.calls))
         self.assertTrue(any(path.endswith("/stats") for path, *_ in context.calls))
+        self.assertTrue(any(path.endswith("/bot_roles/changes") for path, *_ in context.calls))
 
 
 if __name__ == "__main__":
