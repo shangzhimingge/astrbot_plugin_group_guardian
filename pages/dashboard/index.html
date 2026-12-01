@@ -559,6 +559,7 @@ html,body{height:100%;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","P
             刷新
           </button>
         </div>
+        <div id="botRoleStatus" class="muted" role="status" aria-live="polite" style="min-height:18px;margin:-8px 0 12px"></div>
         <div class="card">
           <div class="card-header"><h2>群列表</h2><div class="header-actions"><input type="text" class="input-sm" id="searchGroupInput" placeholder="搜索群号/群名..." /></div></div>
           <div class="group-grid" id="groupGrid"><p class="empty">加载中...</p></div>
@@ -1138,6 +1139,7 @@ function cssAttr(s) {
         typeof message !== 'object') {
       next.message = String(message);
     }
+    if (envelope.role_scope) next.role_scope = String(envelope.role_scope);
     return next;
   }
 
@@ -1147,7 +1149,7 @@ function cssAttr(s) {
     var keys = [
       'stale', 'message', 'msg', 'wording', 'meta', 'requestId',
       'request_id', 'traceId', 'trace_id', 'headers', 'config',
-      'request', 'statusText'
+      'request', 'statusText', 'role_scope'
     ];
     return keys.some(function(key) {
       return Object.prototype.hasOwnProperty.call(r, key);
@@ -1238,8 +1240,9 @@ var ROLE_NAME = { owner: '群主', admin: '管理员', member: '成员' };
     if (!data || typeof data !== 'object' || !meta) return data;
     try {
       Object.defineProperty(data, '_api_meta', { value: meta, configurable: true });
+      if (meta.role_scope) data.role_scope = meta.role_scope;
     } catch(e) {
-      try { data._api_meta = meta; } catch(e2) {}
+      try { data._api_meta = meta; if (meta.role_scope) data.role_scope = meta.role_scope; } catch(e2) {}
     }
     return data;
   }
@@ -1494,12 +1497,14 @@ function promptModal(opts) {
 }
 
 function switchTab(tabName) {
+  if (tabName !== 'groups') stopBotRoleAutoPoll();
   $$('.nav-item').forEach(function(i) { i.classList.toggle('active', i.dataset.tab === tabName); });
   $$('.mobile-nav-item').forEach(function(i) { i.classList.toggle('active', i.dataset.tab === tabName); });
   $$('.tab-panel').forEach(function(p) { p.classList.remove('active'); });
   $('#tab-' + tabName).classList.add('active');
   if (tabName === 'overview') loadOverview();
   if (tabName === 'groups') {
+    stopBotRoleAutoPoll();
     $('#memberPanel').style.display = 'none';
     var groupCard = $('#groupGrid');
     if (groupCard) groupCard = groupCard.closest('.card');
@@ -1909,12 +1914,22 @@ async function loadGroupRankHistory(days, epoch) {
   c.innerHTML = html;
 }
 
-async function loadGroups(force, refreshRoles) {
+async function loadGroups(force, refreshRoles, autoRecover) {
+  if (force || refreshRoles) stopBotRoleAutoPoll();
   var epoch = beginLoad('groups');
   var roleEpoch = ++BOT_ROLE_LOAD_EPOCH;
+  var requestGeneration = BOT_ROLE_AUTO.generation;
+  var requestToken = { epoch: epoch, roleEpoch: roleEpoch };
+  BOT_GROUP_REQUEST_PENDING = requestToken;
   BOT_GROUP_LIST_READY_EPOCH = 0;
+  var previousScope = BOT_ROLE_SCOPE || BOT_ROLE_AUTO.scope;
   var grid = $('#groupGrid');
   if (!isCurrentLoad('groups', epoch)) return;
+  if (autoRecover) {
+    CONFIG._groups = [];
+    clearBotRoleConfirmations();
+    grid.innerHTML = '<p class="empty">正在确认可用的机器人连接…</p>';
+  }
   if (force || refreshRoles) {
     BOT_ROLES = {};
     BOT_ROLE_INFLIGHT = {};
@@ -1922,14 +1937,49 @@ async function loadGroups(force, refreshRoles) {
     applyBotRoleBadges();
   }
   if (force) grid.innerHTML = '<p class="empty">加载中...</p>';
-  var res = await safeGet('groups', (force || refreshRoles) ? { force: 1 } : undefined);
-  if (!isCurrentLoad('groups', epoch) || roleEpoch !== BOT_ROLE_LOAD_EPOCH) return;
-  if (isApiError(res) || !Array.isArray(res)) { grid.innerHTML = '<p class="empty">' + esc(payloadFailure(res, '群列表')) + '</p>'; return; }
-  if (res && res._api_meta && res._api_meta.message) toast(res._api_meta.message, res._api_meta.stale ? 'warning' : 'info');
-  BOT_ROLE_SCOPE = res.length && res[0].role_scope ? String(res[0].role_scope) : '';
+  var groupParams = (force || refreshRoles) ? { force: 1 } : {};
+  if (previousScope) groupParams.role_scope = previousScope;
+  if (autoRecover) groupParams.auto_recover = 1;
+  var res;
+  try {
+    res = await safeGet('groups', Object.keys(groupParams).length ? groupParams : undefined);
+  } finally {
+    if (BOT_GROUP_REQUEST_PENDING === requestToken) BOT_GROUP_REQUEST_PENDING = null;
+  }
+  if (!isCurrentLoad('groups', epoch) || roleEpoch !== BOT_ROLE_LOAD_EPOCH
+      || !roleAutoPageActive() || (autoRecover && requestGeneration !== BOT_ROLE_AUTO.generation)) return;
+  if (isApiError(res) || !Array.isArray(res)) {
+    grid.innerHTML = '<p class="empty">' + esc(payloadFailure(res, '群列表')) + '</p>';
+    setBotRoleStatus('群列表暂不可用，10 秒后重试');
+    BOT_ROLE_AUTO.backoff = 10000;
+    scheduleBotRoleAutoPoll(10000);
+    return;
+  }
+  if (res && res._api_meta && res._api_meta.message && !autoRecover) toast(res._api_meta.message, res._api_meta.stale ? 'warning' : 'info');
+  BOT_ROLE_SCOPE = (res.role_scope || res._api_meta && res._api_meta.role_scope || (res.length && res[0].role_scope)) || '';
   CONFIG._groups = res;
   BOT_GROUP_LIST_READY_EPOCH = roleEpoch;
+  var previousAutoScope = BOT_ROLE_AUTO.scope;
+  if (previousAutoScope !== BOT_ROLE_SCOPE) {
+    BOT_ROLE_AUTO.scope = BOT_ROLE_SCOPE;
+    BOT_ROLE_AUTO.cursor = 0;
+    BOT_ROLE_AUTO.noticeQueue = [];
+    BOT_ROLE_AUTO.fallbackQueue = [];
+    BOT_ROLE_AUTO.fallbackIndex = 0;
+    BOT_ROLE_AUTO.lastFallbackAt = 0;
+  }
   renderGroups(res, roleEpoch, !!(force || refreshRoles));
+  if (!BOT_ROLE_SCOPE || !res.length) {
+    setBotRoleStatus(!BOT_ROLE_SCOPE
+      ? ((res && res._api_meta && res._api_meta.message) || '当前没有可用群角色会话，10 秒后重新检查连接')
+      : '当前账号尚未加入群，10 秒后重新检查');
+    BOT_ROLE_AUTO.backoff = 10000;
+    scheduleBotRoleAutoPoll(10000);
+  } else {
+    setBotRoleStatus('');
+    BOT_ROLE_AUTO.backoff = 5000;
+    scheduleBotRoleAutoPoll(5000);
+  }
 }
 
 /* Issue #89：在群卡片上标出机器人在该群的身份。普通成员无法撤回/禁言，
@@ -1938,10 +1988,16 @@ var BOT_ROLES = {};
 var BOT_ROLE_LOAD_EPOCH = 0;
 var BOT_GROUP_LIST_READY_EPOCH = 0;
 var BOT_ROLE_SCOPE = '';
+var BOT_GROUP_REQUEST_PENDING = null;
 var BOT_ROLE_CHUNK = 30;
 // 正在请求中的群：搜索框每次输入都会重新渲染群卡片，没有这个标记会对同一批群
 // 反复发起 bot_roles 请求，每次都让后端逐群查询协议端，叠加起来拖慢整个 AstrBot。
 var BOT_ROLE_INFLIGHT = {};
+var BOT_ROLE_AUTO = {
+  timer: null, busy: false, generation: 0, scope: '', cursor: 0,
+  noticeQueue: [], fallbackQueue: [], fallbackIndex: 0, lastFallbackAt: 0,
+  backoff: 5000, recovering: false
+};
 
 function botRoleBadge(role) {
   if (role === 'owner') return '<span class="group-badge badge-white" data-bot-role="owner">机器人:群主</span>';
@@ -1949,6 +2005,7 @@ function botRoleBadge(role) {
   if (role === 'member') return '<span class="group-badge badge-black" data-bot-role="member" title="机器人不是管理员，无法撤回或禁言，该群自动审核已跳过">机器人非管理</span>';
   if (role === 'unknown') return '<span class="group-badge" data-bot-role="unknown" title="尚未确认机器人在该群的 QQ 角色">机器人身份未知</span>';
   if (role === 'pending') return '<span class="group-badge" data-bot-role="pending">机器人角色查询中</span>';
+  if (role === 'deferred') return '<span class="group-badge" data-bot-role="deferred" title="自动刷新已排队">机器人角色稍后刷新</span>';
   return '';
 }
 
@@ -2024,6 +2081,192 @@ async function fillBotRoles(groupIds, isRetry, force, roleEpoch, roleScope) {
   }
 }
 
+function roleAutoPageActive() {
+  var panel = $('#memberPanel');
+  return $('#tab-groups').classList.contains('active')
+    && !document.hidden
+    && !(panel && panel.style.display !== 'none');
+}
+
+function setBotRoleStatus(message) {
+  var node = $('#botRoleStatus');
+  if (node && node.textContent !== message) node.textContent = message || '';
+}
+
+function clearBotRoleConfirmations() {
+  BOT_ROLES = {};
+  BOT_ROLE_INFLIGHT = {};
+  applyBotRoleBadges();
+}
+
+function stopBotRoleAutoPoll() {
+  BOT_ROLE_AUTO.generation++;
+  if (BOT_ROLE_AUTO.timer) clearTimeout(BOT_ROLE_AUTO.timer);
+  BOT_ROLE_AUTO.timer = null;
+}
+
+function scheduleBotRoleAutoPoll(delay) {
+  if (!roleAutoPageActive()) return;
+  if (BOT_ROLE_AUTO.timer) clearTimeout(BOT_ROLE_AUTO.timer);
+  var generation = BOT_ROLE_AUTO.generation;
+  BOT_ROLE_AUTO.timer = setTimeout(function() {
+    BOT_ROLE_AUTO.timer = null;
+    pollBotRoleChanges(generation);
+  }, Math.max(0, delay || 0));
+}
+
+function applyAutomaticRoleMap(data) {
+  if (!data || typeof data !== 'object') return [];
+  var deferred = [];
+  Object.keys(data).forEach(function(gid) {
+    var role = data[gid];
+    if (role === 'owner' || role === 'admin' || role === 'member' || role === 'unknown') BOT_ROLES[gid] = role;
+    else if (role === 'pending' || role === 'deferred') {
+      BOT_ROLES[gid] = role;
+      deferred.push(gid);
+    } else BOT_ROLES[gid] = 'unknown';
+  });
+  applyBotRoleBadges();
+  return deferred;
+}
+
+async function pollBotRoleChanges(generation) {
+  if (generation !== BOT_ROLE_AUTO.generation || !roleAutoPageActive()) return;
+  if (BOT_GROUP_REQUEST_PENDING) {
+    scheduleBotRoleAutoPoll(1000);
+    return;
+  }
+  if (BOT_ROLE_AUTO.busy || Object.keys(BOT_ROLE_INFLIGHT).length) {
+    scheduleBotRoleAutoPoll(1000);
+    return;
+  }
+  BOT_ROLE_AUTO.busy = true;
+  var scope = BOT_ROLE_SCOPE;
+  try {
+    if (!scope || BOT_GROUP_LIST_READY_EPOCH !== BOT_ROLE_LOAD_EPOCH) {
+      setBotRoleStatus('正在重新确认机器人连接…');
+      BOT_ROLE_AUTO.backoff = 10000;
+      loadGroups(true, true, true);
+      return;
+    }
+    var status = await safeGet('bot_roles/changes', { role_scope: scope, since: BOT_ROLE_AUTO.cursor });
+    if (generation !== BOT_ROLE_AUTO.generation || scope !== BOT_ROLE_SCOPE) return;
+    if (isApiError(status) || !status || typeof status !== 'object') {
+      clearBotRoleConfirmations();
+      setBotRoleStatus('机器人连接状态暂不可确认，10 秒后重试');
+      BOT_ROLE_AUTO.backoff = 10000;
+      return;
+    }
+    if (status.state === 'scope_changed' || status.state === 'expired') {
+      clearBotRoleConfirmations();
+      setBotRoleStatus(status.state === 'scope_changed' ? '检测到机器人账号变化，正在刷新群列表…' : '群角色会话已过期，正在恢复…');
+      BOT_ROLE_AUTO.recovering = true;
+      loadGroups(true, true, true);
+      return;
+    }
+    if (status.state === 'offline') {
+      clearBotRoleConfirmations();
+      setBotRoleStatus('机器人暂时离线，正在尝试恢复连接…');
+      BOT_ROLE_AUTO.backoff = 10000;
+      BOT_ROLE_AUTO.recovering = true;
+      loadGroups(true, true, true);
+      return;
+    }
+    if (status.state !== 'ready') {
+      clearBotRoleConfirmations();
+      setBotRoleStatus('机器人连接状态未知，10 秒后重试');
+      BOT_ROLE_AUTO.backoff = 10000;
+      return;
+    }
+    BOT_ROLE_AUTO.recovering = false;
+    BOT_ROLE_AUTO.backoff = 5000;
+    BOT_ROLE_AUTO.cursor = Number(status.revision) || 0;
+    if (status.overflow) {
+      BOT_ROLE_AUTO.noticeQueue = [];
+    BOT_ROLE_AUTO.fallbackQueue = [];
+      clearBotRoleConfirmations();
+      setBotRoleStatus('角色变更较多，正在分批校验群角色');
+    } else {
+      setBotRoleStatus('');
+      (status.group_ids || []).forEach(function(gid) {
+        gid = String(gid);
+        if (CONFIG._groups.some(function(group) { return String(group.group_id) === gid; })
+            && BOT_ROLE_AUTO.noticeQueue.indexOf(gid) < 0) BOT_ROLE_AUTO.noticeQueue.push(gid);
+      });
+    }
+    if (!CONFIG._groups || !CONFIG._groups.length) {
+      BOT_ROLE_AUTO.backoff = 10000;
+      loadGroups(true, true);
+      return;
+    }
+    var noticeIds = [];
+    if (BOT_ROLE_AUTO.noticeQueue.length) {
+      noticeIds = BOT_ROLE_AUTO.noticeQueue.splice(0, 2);
+    }
+    var fallbackIds = [];
+    var now = Date.now();
+    if (now - BOT_ROLE_AUTO.lastFallbackAt >= 12000 && CONFIG._groups && CONFIG._groups.length) {
+      if (BOT_ROLE_AUTO.fallbackQueue.length) {
+        fallbackIds.push(BOT_ROLE_AUTO.fallbackQueue.shift());
+      }
+      var all = CONFIG._groups.map(function(group) { return String(group.group_id); });
+      var newLimit = Math.max(0, 2 - fallbackIds.length);
+      var checked = 0;
+      while (fallbackIds.length < 2 && checked < all.length && fallbackIds.length < newLimit + (fallbackIds.length ? 1 : 0)) {
+        var candidate = all[(BOT_ROLE_AUTO.fallbackIndex + checked) % all.length];
+        checked++;
+        if (fallbackIds.indexOf(candidate) < 0 && BOT_ROLE_AUTO.fallbackQueue.indexOf(candidate) < 0) fallbackIds.push(candidate);
+      }
+      var advanced = Math.max(1, checked);
+      BOT_ROLE_AUTO.fallbackIndex = (BOT_ROLE_AUTO.fallbackIndex + advanced) % all.length;
+      BOT_ROLE_AUTO.lastFallbackAt = now;
+    }
+    async function requestAutomaticBatch(ids, priority) {
+      if (!ids.length) return;
+      if (generation !== BOT_ROLE_AUTO.generation || scope !== BOT_ROLE_SCOPE || !roleAutoPageActive()) return;
+      var autoResult = await safeGet('bot_roles', {
+        auto: 1, priority: priority, role_scope: scope, group_ids: ids.join(',')
+      });
+      if (generation !== BOT_ROLE_AUTO.generation || scope !== BOT_ROLE_SCOPE || !roleAutoPageActive()) {
+        if (scope === BOT_ROLE_SCOPE) {
+          var suspendedQueue = priority === 'notice' ? BOT_ROLE_AUTO.noticeQueue : BOT_ROLE_AUTO.fallbackQueue;
+          ids.forEach(function(gid) { if (suspendedQueue.length < 128 && suspendedQueue.indexOf(gid) < 0) suspendedQueue.push(gid); });
+        }
+        return;
+      }
+      var retryIds;
+      if (isApiError(autoResult)) {
+        ids.forEach(function(gid) { BOT_ROLES[gid] = 'unknown'; });
+        applyBotRoleBadges();
+        retryIds = ids;
+      } else retryIds = applyAutomaticRoleMap(autoResult);
+      var queue = priority === 'notice' ? BOT_ROLE_AUTO.noticeQueue : BOT_ROLE_AUTO.fallbackQueue;
+      retryIds.forEach(function(gid) {
+        if (queue.length < 128 && queue.indexOf(gid) < 0) queue.push(gid);
+      });
+    }
+    // Notice bursts never starve the fair, account-wide silent-change sweep.
+    await requestAutomaticBatch(noticeIds, 'notice');
+    await requestAutomaticBatch(fallbackIds, 'fallback');
+  } catch (_err) {
+    if (generation !== BOT_ROLE_AUTO.generation || !roleAutoPageActive()) return;
+    clearBotRoleConfirmations();
+    setBotRoleStatus('自动角色校验暂时失败，10 秒后重试');
+    BOT_ROLE_AUTO.backoff = 10000;
+  } finally {
+    BOT_ROLE_AUTO.busy = false;
+    if (generation === BOT_ROLE_AUTO.generation && roleAutoPageActive()) {
+      scheduleBotRoleAutoPoll(BOT_ROLE_AUTO.backoff);
+    }
+  }
+}
+
+document.addEventListener('visibilitychange', function() {
+  if (document.hidden) stopBotRoleAutoPoll();
+  else if (roleAutoPageActive()) scheduleBotRoleAutoPoll(0);
+});
+window.addEventListener('pagehide', stopBotRoleAutoPoll);
+
 function renderGroups(groups, roleEpoch, forceRoles) {
   var grid = $('#groupGrid');
   var keyword = ($('#searchGroupInput') && $('#searchGroupInput').value || '').toLowerCase().trim();
@@ -2083,6 +2326,7 @@ function renderGroups(groups, roleEpoch, forceRoles) {
 }
 
 async function openMemberPanel(gid, force) {
+  stopBotRoleAutoPoll();
   var epoch = beginLoad('group-members');
   gid = String(gid);
   CURRENT_GROUP = gid;
@@ -4494,6 +4738,7 @@ async function init() {
     CURRENT_GROUP = null;
     CACHED_GROUP_ID = null;
     CURRENT_MEMBERS = [];
+    scheduleBotRoleAutoPoll(0);
   });
 
   var searchGroupInput = document.getElementById('searchGroupInput');

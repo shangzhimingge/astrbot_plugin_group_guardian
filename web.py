@@ -25,6 +25,7 @@ from .ai_relay import (
     ai_relay_risk_acknowledged,
 )
 from .constants import PLUGIN_NAME, PLUGIN_VERSION
+from .single_flight import shared_task, wait_shared
 
 
 class WebMixin:
@@ -596,13 +597,14 @@ class WebMixin:
         return timestamp > cls._web_cache_timestamp(current)
 
     def _store_web_group_snapshot(
-        self, timestamp: float, data: list, *, stale: bool = False
+        self, timestamp: float, data: list, *, stale: bool = False, role_scope: str = ""
     ) -> None:
         """Keep newer real data ahead of older requests and local fallbacks."""
         current = getattr(self, "_web_group_cache", None)
         if self._web_snapshot_should_replace(current, timestamp, stale):
             self._web_group_cache = {
                 "ts": timestamp, "data": data, "_stale": bool(stale),
+                "role_scope": role_scope if not stale else "",
             }
 
     def _current_web_group_snapshot(self) -> dict:
@@ -754,6 +756,7 @@ class WebMixin:
                 ("/moderation_review/audit", self._web_review_audit, ["GET"], "获取误判复盘审计记录"),
                 ("/groups", self._web_get_groups, ["GET"], "获取群列表"),
                 ("/bot_roles", self._web_get_bot_roles, ["GET"], "查询机器人在各群的角色"),
+                ("/bot_roles/changes", self._web_get_bot_role_changes, ["GET"], "查询机器人群角色变更"),
                 ("/group_members", self._web_get_group_members, ["GET"], "获取群成员列表"),
                 ("/whitelist/add", self._web_whitelist_add, ["POST"], "添加群白名单"),
                 ("/whitelist/remove", self._web_whitelist_remove, ["POST"], "移除群白名单"),
@@ -1795,14 +1798,147 @@ class WebMixin:
     BOT_ROLE_MAX_BACKGROUND = 60
     BOT_ROLE_SCOPE_MAX = 8
     BOT_ROLE_SCOPE_TTL = 120.0
+    BOT_ROLE_JOURNAL_MAX = 128
+    BOT_ROLE_STATUS_TTL = 5.0
+    BOT_ROLE_STATUS_WAIT = 2.0
+    BOT_ROLE_AUTO_FALLBACK_WINDOW = 12.0
+    BOT_ROLE_AUTO_NOTICE_WINDOW = 5.0
+    BOT_ROLE_AUTO_PER_WINDOW = 2
+    BOT_ROLE_AUTO_CACHE_MAX = 2000
+
+    def _record_web_bot_role_change(self, event, group_id):
+        """Append one verified OneBot group-admin notice for scoped Web readers."""
+        gid = str(group_id or "").strip()
+        if not re.fullmatch(r"[0-9]+", gid):
+            return
+        gid = str(int(gid))
+        if gid == "0":
+            return
+        try:
+            client = self._normalize_action_client(getattr(event, "bot", None))
+            bot_id = self._event_bot_id(event)
+        except Exception:
+            client, bot_id = None, ""
+        if not client or not bot_id:
+            return
+        journal = getattr(self, "_web_bot_role_journal", None)
+        if journal is None:
+            journal = self._web_bot_role_journal = deque(maxlen=self.BOT_ROLE_JOURNAL_MAX)
+        revision = getattr(self, "_web_bot_role_revision", 0) + 1
+        self._web_bot_role_revision = revision
+        journal.append((revision, client, bot_id, gid, time.monotonic()))
+        checked = getattr(self, "_bot_role_auto_checked", None)
+        if checked:
+            suffix = f":bot:{bot_id}:{gid}"
+            for key in [key for key in checked if key.startswith(f"client:{id(client)}") and key.endswith(suffix)]:
+                checked.pop(key, None)
+
+    async def _probe_web_role_scope(self, scope_entry):
+        """Return ready/scope_changed/offline using a bounded, shared login probe."""
+        _ts, client, expected_bot_id, _groups = scope_entry
+        now = time.monotonic()
+        cache = getattr(self, "_web_bot_role_probe_cache", None)
+        if cache is None:
+            cache = self._web_bot_role_probe_cache = {}
+        key = (id(client), str(expected_bot_id))
+        cached = cache.get(key)
+        if cached and cached[0] is client and now - cached[3] < self.BOT_ROLE_STATUS_TTL:
+            observed = cached[1]
+        else:
+            async def probe():
+                started = time.monotonic()
+                try:
+                    ok, info, _error = await asyncio.wait_for(
+                        self._call_group_api_result(client, "get_login_info", "检查 Web bot 连接"),
+                        min(1.0, self.BOT_ROLE_STATUS_WAIT),
+                    )
+                    observed_id = self._safe_int(info.get("user_id", 0), 0) if ok and isinstance(info, dict) else 0
+                    observed = str(observed_id) if observed_id > 0 else ""
+                except Exception:
+                    observed = ""
+                # On adapters with multiple reverse sockets, try the pinned
+                # account explicitly if an unscoped identity probe was rejected.
+                if not observed and time.monotonic() - started < self.BOT_ROLE_STATUS_WAIT:
+                    remaining = max(0.01, self.BOT_ROLE_STATUS_WAIT - (time.monotonic() - started))
+                    try:
+                        ok, info, _error = await asyncio.wait_for(
+                            self._call_group_api_result(
+                                client, "get_login_info", "检查 Web bot 连接",
+                                self_id=str(expected_bot_id),
+                            ), remaining,
+                        )
+                        observed_id = self._safe_int(info.get("user_id", 0), 0) if ok and isinstance(info, dict) else 0
+                        observed = str(observed_id) if observed_id > 0 else ""
+                    except Exception:
+                        observed = ""
+                return observed
+
+            task = shared_task(self, "_web_bot_role_probe_inflight", key, probe)
+            ok, observed = await wait_shared(task, self.BOT_ROLE_STATUS_WAIT)
+            observed = observed if ok and isinstance(observed, str) else ""
+            if len(cache) >= 32 and key not in cache:
+                cache.clear()
+            cache[key] = (client, observed, "ready" if observed else "offline", time.monotonic())
+        if not observed:
+            return "offline"
+        return "ready" if observed == str(expected_bot_id) else "scope_changed"
+
+    async def _web_get_bot_role_changes(self):
+        """Read-only, authenticated scope status + non-destructive notice journal."""
+        try:
+            token = str(quart_request.args.get("role_scope", "") or "")
+            raw_since = str(quart_request.args.get("since", "0") or "0").strip()
+            if not raw_since.isdigit():
+                return jsonify({"status": "success", "data": {
+                    "state": "expired", "revision": 0, "group_ids": [], "overflow": False,
+                }})
+            since = int(raw_since)
+            scopes = getattr(self, "_web_bot_role_scopes", {}) or {}
+            scope = scopes.get(token)
+            revision = getattr(self, "_web_bot_role_revision", 0)
+            empty = {"revision": revision, "group_ids": [], "overflow": False}
+            if not token or scope is None or time.monotonic() - scope[0] > self.BOT_ROLE_SCOPE_TTL or since > revision:
+                return jsonify({"status": "success", "data": {"state": "expired", **empty}})
+            state = await self._probe_web_role_scope(scope)
+            current_scope = scopes.get(token)
+            if (current_scope is None or current_scope[1] is not scope[1]
+                    or str(current_scope[2]) != str(scope[2])):
+                return jsonify({"status": "success", "data": {
+                    "state": "expired", "revision": getattr(self, "_web_bot_role_revision", 0),
+                    "group_ids": [], "overflow": False,
+                }})
+            revision = getattr(self, "_web_bot_role_revision", 0)
+            if state == "ready":
+                # Touch the same token and account; a healthy active page must
+                # not force a full role sweep merely because its lease elapsed.
+                scopes[token] = (time.monotonic(), current_scope[1], current_scope[2], current_scope[3])
+            if state != "ready":
+                return jsonify({"status": "success", "data": {"state": state, **empty}})
+            journal = getattr(self, "_web_bot_role_journal", ())
+            overflow = bool(journal and since < journal[0][0] - 1)
+            dirty = []
+            seen = set()
+            for rev, client, bot_id, gid, _created in journal:
+                if rev > since and client is scope[1] and bot_id == str(scope[2]) and gid in scope[3] and gid not in seen:
+                    dirty.append(gid)
+                    seen.add(gid)
+            return jsonify({"status": "success", "data": {
+                "state": "ready", "revision": revision,
+                "group_ids": dirty[:self.BOT_ROLE_JOURNAL_MAX], "overflow": overflow,
+            }})
+        except Exception as e:
+            return jsonify({"status": "error", "message": str(e)})
 
     async def _web_get_bot_roles(self):
         try:
             force = str(quart_request.args.get("force", "")).strip().lower() in ("1", "true", "yes")
+            automatic = str(quart_request.args.get("auto", "")).strip().lower() in ("1", "true", "yes")
+            priority = str(quart_request.args.get("priority", "fallback") or "fallback").strip().lower()
             scope_token = str(quart_request.args.get("role_scope", "") or "")
             has_scope_token = "role_scope" in quart_request.args
             scope_entry = (getattr(self, "_web_bot_role_scopes", {}) or {}).get(scope_token)
-            if scope_entry and time.time() - scope_entry[0] > self.BOT_ROLE_SCOPE_TTL:
+            if scope_entry and time.monotonic() - scope_entry[0] > self.BOT_ROLE_SCOPE_TTL:
+                getattr(self, "_web_bot_role_scopes", {}).pop(scope_token, None)
                 scope_entry = None
             raw = str(quart_request.args.get("group_ids", "") or "")
             group_ids = []
@@ -1825,6 +1961,63 @@ class WebMixin:
                 bot_id = scoped_bot_id
             else:
                 client = bot_id = None
+            if automatic and (not scope_entry or priority not in ("notice", "fallback") or len(group_ids) > 2):
+                return jsonify({"status": "success", "data": {gid: "deferred" for gid in group_ids}})
+            automatic_reuse = {}
+            automatic_allowed = list(group_ids)
+            automatic_deferred = []
+            if automatic:
+                scope_key = self._role_scope_key(client, bot_id)
+                checked = getattr(self, "_bot_role_auto_checked", None)
+                if checked is None:
+                    checked = self._bot_role_auto_checked = {}
+                now_mono = time.monotonic()
+                if priority == "notice":
+                    journal = getattr(self, "_web_bot_role_journal", ())
+                    recent_notices = {
+                        gid for _rev, notice_client, notice_bot, gid, _created in journal
+                        if notice_client is client and notice_bot == str(bot_id)
+                        and now_mono - _created <= 30.0
+                    }
+                    for gid in list(automatic_allowed):
+                        if gid not in recent_notices:
+                            automatic_reuse[gid] = "unknown"
+                            automatic_allowed.remove(gid)
+                # Tabs observing the same live account share a short completed-result window.
+                for gid in list(automatic_allowed):
+                    cache_key = f"{scope_key}:{gid}"
+                    previous = checked.get(cache_key)
+                    if previous and now_mono - previous[1] < (5.0 if priority == "notice" else self.BOT_ROLE_AUTO_FALLBACK_WINDOW):
+                        automatic_reuse[gid] = previous[0]
+                        automatic_allowed.remove(gid)
+                windows = getattr(self, "_bot_role_auto_windows", None)
+                if windows is None:
+                    windows = self._bot_role_auto_windows = {}
+                for key, value in list(windows.items()):
+                    if now_mono - value[0] > max(self.BOT_ROLE_AUTO_FALLBACK_WINDOW, self.BOT_ROLE_AUTO_NOTICE_WINDOW) * 2:
+                        windows.pop(key, None)
+                budget_key = (scope_key, priority)
+                window, used = windows.get(budget_key, (0.0, set()))
+                duration = self.BOT_ROLE_AUTO_NOTICE_WINDOW if priority == "notice" else self.BOT_ROLE_AUTO_FALLBACK_WINDOW
+                if now_mono - window >= duration:
+                    window, used = now_mono, set()
+                remaining = self.BOT_ROLE_AUTO_PER_WINDOW - len(used)
+                accepted = []
+                role_inflight = getattr(self, "_bot_role_inflight", {}) or {}
+                for gid in automatic_allowed:
+                    cache_key = f"{scope_key}:{gid}"
+                    live_task = role_inflight.get(cache_key)
+                    if gid in used and (live_task is None or live_task.done()):
+                        automatic_deferred.append(gid)
+                    elif gid in used or remaining > 0:
+                        accepted.append(gid)
+                        if gid not in used:
+                            used.add(gid)
+                            remaining -= 1
+                    else:
+                        automatic_deferred.append(gid)
+                windows[budget_key] = (window, used)
+                automatic_allowed = accepted
             semaphore = getattr(self, "_bot_role_web_semaphore", None)
             if semaphore is None:
                 semaphore = self._bot_role_web_semaphore = asyncio.Semaphore(self.BOT_ROLES_CONCURRENCY)
@@ -1832,15 +2025,33 @@ class WebMixin:
             if task_refs is None:
                 task_refs = self._bot_role_tasks = set()
             remaining_slots = max(0, self.BOT_ROLE_MAX_BACKGROUND - len(task_refs))
-            scheduled_group_ids = group_ids[:remaining_slots]
-            skipped_group_ids = group_ids[remaining_slots:]
+            candidate_ids = automatic_allowed if automatic else group_ids
+            scheduled_group_ids = candidate_ids[:remaining_slots]
+            skipped_group_ids = candidate_ids[remaining_slots:] + automatic_deferred
+
+            def latest_notice_revision(gid):
+                return max((rev for rev, notice_client, notice_bot, notice_gid, _created
+                            in getattr(self, "_web_bot_role_journal", ())
+                            if notice_client is client and notice_bot == str(bot_id)
+                            and notice_gid == gid), default=0)
 
             async def query(gid):
                 async with semaphore:
-                    return gid, await self._get_bot_group_role(
-                        None, gid, force=force, client=client, self_id=bot_id,
+                    notice_revision = latest_notice_revision(gid) if automatic else 0
+                    role = await self._get_bot_group_role(
+                        None, gid, force=(automatic or force), client=client, self_id=bot_id,
                         allow_stale=False,
                     )
+                    if automatic:
+                        if latest_notice_revision(gid) > notice_revision:
+                            return gid, "deferred"
+                        checked = getattr(self, "_bot_role_auto_checked", None)
+                        if checked is None:
+                            checked = self._bot_role_auto_checked = {}
+                        if len(checked) >= self.BOT_ROLE_AUTO_CACHE_MAX:
+                            checked.clear()
+                        checked[f"{self._role_scope_key(client, bot_id)}:{gid}"] = (role or "unknown", time.monotonic())
+                    return gid, role
 
             tasks = [asyncio.ensure_future(query(gid)) for gid in scheduled_group_ids]
             for task in tasks:
@@ -1853,16 +2064,17 @@ class WebMixin:
             # 超时未完成的查询不取消：让它们在后台跑完并写入角色缓存，下次刷新即可命中。
             # 必须持有引用，否则事件循环只保留弱引用，任务可能被提前回收。
             roles = {gid: "unknown" for gid in out_of_scope_ids}
+            roles.update(automatic_reuse)
             for task in done:
                 try:
                     gid, role = task.result()
                 except Exception:
                     continue
-                roles[gid] = role if role in ("owner", "admin", "member") else "unknown"
+                roles[gid] = role if role in ("owner", "admin", "member", "deferred") else "unknown"
             for gid in group_ids:
                 roles.setdefault(gid, "pending")
             for gid in skipped_group_ids:
-                roles[gid] = "unknown"
+                roles[gid] = "deferred" if automatic else "unknown"
             return jsonify({"status": "success", "data": roles})
         except Exception as e:
             return jsonify({"status": "error", "message": str(e)})
@@ -1871,16 +2083,114 @@ class WebMixin:
         # 获取 Bot 加入的所有群列表，附带群头像、黑白名单状态、今日拦截数。
         # 需要 QQ 客户端已连接，否则返回错误提示。
         force = str(quart_request.args.get("force", "")).strip().lower() in ("1", "true", "yes")
+        requested_scope = str(quart_request.args.get("role_scope", "") or "")
+        automatic_recovery = str(quart_request.args.get("auto_recover", "")).strip().lower() in ("1", "true", "yes")
+        scopes = getattr(self, "_web_bot_role_scopes", {}) or {}
+        prior_scope = scopes.get(requested_scope) if requested_scope else None
+        expired_scope = None
+        if prior_scope and time.monotonic() - prior_scope[0] > self.BOT_ROLE_SCOPE_TTL:
+            expired_scope = prior_scope
+            scopes.pop(requested_scope, None)
+            prior_scope = None
         cache = self._current_web_group_snapshot()
         now = time.time()
-        if not force and self._web_cache_is_fresh(cache, now, 20):
-            return jsonify({"status": "success", "data": cache.get("data", [])})
-        client = await self._get_client()
+        if not force and not requested_scope and self._web_cache_is_fresh(cache, now, 20):
+            return jsonify({"status": "success", "data": cache.get("data", []),
+                            "role_scope": cache.get("role_scope", "")})
+        # A scoped recovery must remain pinned to the transport in its token,
+        # even when a later chat event updated Main._client. With no valid
+        # token, the resolver may select only a sole identifiable transport.
+        scoped_client, scoped_bot_id = None, ""
+        resolver = getattr(self, "_resolve_bot_role_scope", None)
+        if prior_scope:
+            client = prior_scope[1]
+            if callable(resolver):
+                try:
+                    scoped_client, scoped_bot_id, _scope = await resolver(
+                        None, client, max_wait=2.0, refresh_identity=True
+                    )
+                    client = scoped_client
+                except Exception as exc:
+                    logger.debug(f"[GroupMgr] WebUI scoped recovery failed: {exc!r}")
+                    client = None
+                if not client:
+                    # If an unscoped login probe is ambiguous on a shared
+                    # reverse transport, verify the previous pin explicitly.
+                    try:
+                        if await self._probe_web_role_scope(prior_scope) == "ready":
+                            scoped_client, scoped_bot_id = prior_scope[1], str(prior_scope[2])
+                            client = scoped_client
+                    except Exception as exc:
+                        logger.debug(f"[GroupMgr] WebUI pinned identity check failed: {exc!r}")
+                if not client:
+                    # The pinned transport may have disappeared. Only a sole
+                    # verified replacement can recover this page; never consult
+                    # the mutable last-event client during this path.
+                    try:
+                        scoped_client, scoped_bot_id, _scope = await resolver(
+                            None, None, max_wait=2.0, refresh_identity=True
+                        )
+                        client = scoped_client
+                    except Exception as exc:
+                        logger.debug(f"[GroupMgr] WebUI replacement discovery failed: {exc!r}")
+                        client = None
+        elif requested_scope:
+            # An expired/reloaded token may recover only via a sole identifiable
+            # platform; never silently fall back to a last-event `_client`.
+            if callable(resolver):
+                try:
+                    scoped_client, scoped_bot_id, _scope = await resolver(
+                        None, None, max_wait=2.0, refresh_identity=True
+                    )
+                    client = scoped_client
+                except Exception as exc:
+                    logger.debug(f"[GroupMgr] WebUI token recovery failed: {exc!r}")
+                    client = None
+            else:
+                client = None
+        elif automatic_recovery:
+            if callable(resolver):
+                try:
+                    scoped_client, scoped_bot_id, _scope = await resolver(
+                        None, None, max_wait=2.0, refresh_identity=True
+                    )
+                    client = scoped_client
+                except Exception as exc:
+                    logger.debug(f"[GroupMgr] WebUI automatic replacement discovery failed: {exc!r}")
+                    client = None
+            else:
+                client = None
+        else:
+            # Preserve the existing initial/manual group-list transport choice;
+            # only attach role scope if identity verification succeeds.
+            client = await self._get_client()
+            if client and callable(resolver):
+                try:
+                    scoped_client, scoped_bot_id, _scope = await resolver(
+                        None, client, max_wait=2.0, refresh_identity=True
+                    )
+                except Exception as exc:
+                    logger.debug(f"[GroupMgr] WebUI cannot verify selected bot: {exc!r}")
+                    scoped_client, scoped_bot_id = None, ""
+        previous_scope = prior_scope or expired_scope
+        scope_identity_changed = bool(
+            requested_scope and scoped_client and scoped_bot_id
+            and (previous_scope is None
+                 or scoped_client is not previous_scope[1]
+                 or str(scoped_bot_id) != str(previous_scope[2]))
+        )
         if not client:
+            if automatic_recovery:
+                return jsonify({"status": "success", "data": [], "role_scope": "",
+                                "stale": True, "message": "当前没有可唯一确认的机器人连接，稍后自动重试"})
             if self._web_cache_has_snapshot(cache):
-                return jsonify({"status": "success", "data": cache.get("data", []), "stale": True, "message": "无法获取QQ客户端，已显示缓存群列表"})
+                stale_groups = [dict(item) for item in cache.get("data", [])]
+                for item in stale_groups:
+                    item.pop("role_scope", None)
+                return jsonify({"status": "success", "data": stale_groups, "stale": True, "message": "无法确认当前QQ连接，已显示缓存群列表；角色状态待恢复"})
             fallback = self._fallback_web_groups()
             if fallback:
+                fallback = [dict(item, role_scope="") for item in fallback]
                 self._store_web_group_snapshot(now, fallback, stale=True)
                 return jsonify({"status": "success", "data": fallback, "stale": True, "message": "无法获取QQ客户端，已显示本地配置群"})
             return jsonify({"status": "error", "message": "无法获取QQ客户端，请确保已连接"})
@@ -1888,15 +2198,6 @@ class WebMixin:
         # list and subsequent per-group roles use the same account on a shared
         # CQHttp transport. If the transport cannot resolve one safely, the
         # groups remain visible but their role scope is deliberately unknown.
-        scoped_client, scoped_bot_id = None, ""
-        resolver = getattr(self, "_resolve_bot_role_scope", None)
-        if callable(resolver):
-            try:
-                scoped_client, scoped_bot_id, _scope = await resolver(
-                    None, client, max_wait=2.0, refresh_identity=True
-                )
-            except Exception as exc:
-                logger.debug(f"[GroupMgr] WebUI 无法确定群列表所属 bot: {exc!r}")
         try:
             # `self_id` is an SDK routing extension (not OneBot no_cache), used
             # only after the matching client returned a fresh login identity.
@@ -1953,25 +2254,41 @@ class WebMixin:
                 scopes = getattr(self, "_web_bot_role_scopes", None)
                 if scopes is None:
                     scopes = self._web_bot_role_scopes = {}
-                if len(scopes) >= self.BOT_ROLE_SCOPE_MAX:
-                    scopes.pop(next(iter(scopes)))
+                mono_now = time.monotonic()
                 for token, entry in list(scopes.items()):
-                    if time.time() - entry[0] > self.BOT_ROLE_SCOPE_TTL:
+                    if mono_now - entry[0] > self.BOT_ROLE_SCOPE_TTL:
                         scopes.pop(token, None)
-                scope_token = secrets.token_urlsafe(18)
-                scopes[scope_token] = (time.time(), scoped_client, scoped_bot_id,
-                                       {item["group_id"] for item in enriched})
+                group_ids = {item["group_id"] for item in enriched}
+                if (prior_scope and prior_scope[1] is scoped_client
+                        and str(prior_scope[2]) == str(scoped_bot_id)):
+                    scope_token = requested_scope
+                else:
+                    scope_token = next((token for token, entry in scopes.items()
+                                        if entry[1] is scoped_client
+                                        and str(entry[2]) == str(scoped_bot_id)), "")
+                    if not scope_token:
+                        if len(scopes) >= self.BOT_ROLE_SCOPE_MAX:
+                            oldest = min(scopes, key=lambda token: scopes[token][0])
+                            scopes.pop(oldest, None)
+                        scope_token = secrets.token_urlsafe(18)
+                scopes[scope_token] = (mono_now, scoped_client, str(scoped_bot_id), group_ids)
             for item in enriched:
                 item["role_scope"] = scope_token
-            self._store_web_group_snapshot(now, enriched)
-            return jsonify({"status": "success", "data": enriched})
+            self._store_web_group_snapshot(now, enriched, role_scope=scope_token)
+            return jsonify({"status": "success", "data": enriched, "role_scope": scope_token})
         except asyncio.TimeoutError:
+            if automatic_recovery or scope_identity_changed:
+                return jsonify({"status": "success", "data": [], "role_scope": "",
+                                "stale": True, "message": "新机器人群列表暂不可用，正在重试；旧账号群列表已清除"})
             # Another request may have completed while this one was waiting.
             # Read the cache again so an older timeout cannot hide its newer
             # snapshot behind the request-start state captured above.
             cache = self._current_web_group_snapshot()
             if self._web_cache_has_snapshot(cache):
-                return jsonify({"status": "success", "data": cache.get("data", []), "stale": True})
+                stale_groups = [dict(item) for item in cache.get("data", [])]
+                for item in stale_groups:
+                    item.pop("role_scope", None)
+                return jsonify({"status": "success", "data": stale_groups, "role_scope": "", "stale": True})
             fallback = self._fallback_web_groups()
             if fallback:
                 self._store_web_group_snapshot(now, fallback, stale=True)
@@ -1979,9 +2296,15 @@ class WebMixin:
             return jsonify({"status": "error", "message": "获取群列表超时，请稍后重试"})
         except Exception as e:
             logger.warning(f"[GroupMgr] WebUI 获取群列表失败: {e!r}")
+            if automatic_recovery or scope_identity_changed:
+                return jsonify({"status": "success", "data": [], "role_scope": "",
+                                "stale": True, "message": "新机器人群列表暂不可用，正在重试；旧账号群列表已清除"})
             cache = self._current_web_group_snapshot()
             if self._web_cache_has_snapshot(cache):
-                return jsonify({"status": "success", "data": cache.get("data", []), "stale": True, "message": f"获取群列表失败，已显示缓存: {self._format_web_error(e)}"})
+                stale_groups = [dict(item) for item in cache.get("data", [])]
+                for item in stale_groups:
+                    item.pop("role_scope", None)
+                return jsonify({"status": "success", "data": stale_groups, "role_scope": "", "stale": True, "message": f"获取群列表失败，已显示缓存: {self._format_web_error(e)}"})
             fallback = self._fallback_web_groups()
             if fallback:
                 self._store_web_group_snapshot(now, fallback, stale=True)
